@@ -73,6 +73,18 @@
 | **Option 2 (`Exact BF16`, `M = 256`)** | **98.00%** | 93.50% | 0.1929 / 0.9758 | 56.34 | **87.93%** | 4.52 | **7.32×** |
 | **Option 2 (`Exact BF16`, `M = 512`)** | **99.00%** | **96.90%** | 0.0926 / 0.4247 | 68.92 | **85.23%** | 5.40 | **6.13×** |
 
+### Pinned Frequent-Token Cache Ablation (`v0.2` — Achieving `D_KL < 0.05` Zero-Training)
+
+Always refining the lowest `K_pin` BPE token IDs (`0..K_pin-1`, highest-frequency bytes/punctuation/subwords) in Stage-2 alongside the dynamic top-512 Plane-0 tiles (`Qwen/Qwen2.5-1.5B-Instruct`, 200 real hidden states):
+
+| Mode (`M = 512` + Pinned Hot Tokens) | Top-1 Agree | Top-5 Recall | Top-50 KL (Mean / p95) | DRAM Read (MB) | BF16 Skipped |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `INT8 W8A16` (no pin) | 97.50% | 95.30% | 0.0925 / 0.4202 | 56.37 | 87.92% |
+| `INT8 W8A16` + `PIN1024` | 98.00% | 96.00% | 0.0762 / 0.3321 | 57.44 | 87.69% |
+| `INT8 W8A16` + `PIN4096` | 98.00% | 96.70% | 0.0582 / 0.2877 | 61.42 | 86.84% |
+| **`INT8 W8A16` + `PIN8192`** | **98.00%** | **97.10%** | **0.0436 / 0.2374** | **67.08** | **85.63%** |
+| **`Exact BF16` + `PIN8192`** | **99.50%** | **98.70%** | **0.0434 / 0.2367** | **90.29** | **80.66%** |
+
 ---
 
 ## 4. Head-to-Head Laptop Reference: `zLLM v0.1` vs. `llama.cpp` (`Q4_K_M`, `b13717`)

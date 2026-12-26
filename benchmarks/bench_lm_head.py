@@ -21,8 +21,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from zllm.lm_head import (  # noqa: E402
+    build_pinned_hot_tokens,
     cosine_cluster_tiles_16,
     fwht_inplace,
+    merge_stage2_candidates,
     run_lm_head_c_benchmark,
 )
 
@@ -50,6 +52,7 @@ def main() -> None:
     parser.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
     parser.add_argument("--c-only", action="store_true", help="Run only the C wall-clock speed benchmark")
     parser.add_argument("--iters", type=int, default=12)
+    parser.add_argument("--pin-tokens", type=int, default=8192, help="Pinned high-frequency token cache size (0 to disable)")
     parser.add_argument("--out", default=str(REPO_ROOT / "build" / "results" / "bench_lm_head.json"))
     args = parser.parse_args()
 
@@ -137,17 +140,26 @@ def main() -> None:
 
     bf16_bytes = V * D_orig * 2
     p0_bytes = V * (D_pad // 8) + V * n_groups * 2
-    row_offsets = torch.arange(16).unsqueeze(0)
+    pinned_ids = build_pinned_hot_tokens(V, n_pin=args.pin_tokens)
+
+    configs = [
+        ("INT8_W8A16_M512", 512, w8a16_tiled, 16 * (D_orig + 4), speed_data["w8a16_m512_ms"], speed_data["speedup_w8a16_m512"], None),
+        ("BF16_M512",       512, bf16_tiled,  16 * (D_orig * 2), speed_data["bf16_m512_ms"],  speed_data["speedup_bf16_m512"], None),
+    ]
+    if args.pin_tokens > 0:
+        configs.extend([
+            (f"INT8_W8A16_M512_PIN{args.pin_tokens}", 512, w8a16_tiled, 16 * (D_orig + 4), speed_data["w8a16_m512_ms"], speed_data["speedup_w8a16_m512"], pinned_ids),
+            (f"BF16_M512_PIN{args.pin_tokens}",       512, bf16_tiled,  16 * (D_orig * 2), speed_data["bf16_m512_ms"],  speed_data["speedup_bf16_m512"], pinned_ids),
+        ])
 
     modes = {}
-    for key, M, s2_tiled, tile_b, c_ms, sp in [
-        ("INT8_W8A16_M512", 512, w8a16_tiled, 16 * (D_orig + 4), speed_data["w8a16_m512_ms"], speed_data["speedup_w8a16_m512"]),
-        ("BF16_M512",       512, bf16_tiled,  16 * (D_orig * 2), speed_data["bf16_m512_ms"],  speed_data["speedup_bf16_m512"]),
-    ]:
+    for key, M, s2_tiled, tile_b, c_ms, sp, pin_t in configs:
         top_tiles = tile_max.topk(M, dim=-1).indices
         top1_hits, top5_recalls, kls = 0, [], []
+        extra_rows_list = []
         for i in range(200):
-            sr = (top_tiles[i].unsqueeze(1) * 16 + row_offsets).reshape(-1)
+            sr = merge_stage2_candidates(top_tiles[i], perm, inv_perm, pin_t)
+            extra_rows_list.append(int(sr.numel()) - M * 16)
             orig_ids = perm[sr]
             z = stage1_tiled[i].clone()
             vals = s2_tiled[i, sr]
@@ -160,11 +172,14 @@ def main() -> None:
             kl = float(F.kl_div(F.log_softmax(z_orig[idx50], dim=-1), exact_top50_probs[i], reduction="sum").item())
             kls.append(max(kl, 0.0))
 
-        bytes_read = p0_bytes + M * tile_b
+        avg_extra_rows = float(np.mean(extra_rows_list))
+        row_b = tile_b / 16.0
+        bytes_read = p0_bytes + M * tile_b + avg_extra_rows * row_b
         modes[key] = {
             "top1_agreement_pct": round(100.0 * top1_hits / 200.0, 2),
             "top5_recall_pct": round(100.0 * float(np.mean(top5_recalls)), 2),
             "top50_kl_mean": round(float(np.mean(kls)), 4),
+            "top50_kl_p95": round(float(np.percentile(kls, 95)), 4),
             "dram_mb": round(bytes_read / 1e6, 2),
             "bf16_skipped_pct": round(100.0 * (1.0 - bytes_read / bf16_bytes), 2),
             "c_ms": c_ms,

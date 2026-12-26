@@ -19,7 +19,14 @@ from zllm.kv_codec import (  # noqa: E402
     encode_kv_c1,
     encode_kv_c2,
 )
-from zllm.lm_head import cosine_cluster_tiles_16, fwht_inplace, get_lm_head_isa  # noqa: E402
+from zllm.cli import build_tfidf_index, route_top_doc  # noqa: E402
+from zllm.lm_head import (  # noqa: E402
+    build_pinned_hot_tokens,
+    cosine_cluster_tiles_16,
+    fwht_inplace,
+    get_lm_head_isa,
+    merge_stage2_candidates,
+)
 from zllm.nvme_store import ODirectPageReader, ODirectPageWriter  # noqa: E402
 
 
@@ -98,3 +105,30 @@ def test_fwht_orthonormality_and_cosine_tiling() -> None:
     assert perm.shape == (512,)
     assert int(torch.unique(perm).numel()) == 512
     assert clustered_cos >= random_cos
+
+
+def test_pinned_hot_token_cache_merge() -> None:
+    V = 256
+    perm = torch.randperm(V)
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(V)
+
+    pinned = build_pinned_hot_tokens(V, n_pin=32)
+    assert pinned.shape == (32,)
+    top_tiles = torch.tensor([0, 3], dtype=torch.long)  # 32 rows
+    merged = merge_stage2_candidates(top_tiles, perm, inv_perm, pinned)
+    # Every pinned original token must be present in the merged permuted indices
+    merged_orig = set(perm[merged].tolist())
+    assert set(pinned.tolist()).issubset(merged_orig)
+    assert 32 <= int(merged.numel()) <= 64
+
+
+def test_cli_tfidf_router() -> None:
+    docs = [
+        ("aegis.txt", "Project Aegis is an autonomous maritime robotics program in Sendai."),
+        ("borealis.txt", "Project Borealis builds cryogenic storage in Trondheim led by Dr. Sato."),
+    ]
+    tfidf = build_tfidf_index(docs)
+    best_id, score = route_top_doc("Where is Project Aegis located?", tfidf)
+    assert best_id == "aegis.txt"
+    assert score > 0.0

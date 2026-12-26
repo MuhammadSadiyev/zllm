@@ -51,6 +51,20 @@ Measured on **AMD EPYC 9B45 (Zen 5), 2 vCPUs (`AVX-512 VPOPCNTDQ + VNNI + BF16`)
 - Linux `x86_64` with `gcc` (OpenMP + AVX-512 recommended; AVX2/scalar fallbacks compile automatically)
 - Python `>= 3.10`, `numpy`, `torch`, `pytest` (and `transformers` + `libzstd` for full Qwen2.5 RAG/`lm_head` benchmarks)
 
+### CLI Quickstart (`zllm index` / `zllm ask` / `zllm bench`)
+```bash
+pip install -e ".[rag]"
+
+# 1. Precompute 64 KiB-aligned INT4-KV + zstd pages for your local .txt/.md/.pdf folder
+zllm index ./my_docs/ --out ./my_index/
+
+# 2. Ask questions without re-prefilling the document
+zllm ask ./my_index/ "Where is Project Aegis-0000 headquartered?"
+
+# 3. Run the compiled C Bit-Plane FFN benchmark on your CPU
+zllm bench --iters 20
+```
+
 ### Build, Test & Benchmark
 ```bash
 # 1. Compile C shared libraries (libzllm_ffn.so, libzllm_lm_head.so) and benchmark CLIs
@@ -75,7 +89,7 @@ python3 benchmarks/bench_lm_head.py --model Qwen/Qwen2.5-1.5B-Instruct
 
 `zLLM v0.1` is a **modular systems and kernel research engine**, not yet a drop-in replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
 
-- **`lm_head` Screening Tail Distribution (`D_KL`):** At `M = 512`, Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) and **99.00% Top-1** (`BF16`), making it strong for greedy / low-temperature RAG and coding. However, mean Top-50 `D_KL` is **`0.0926`** (because `4.38%` of Top-50 tail probability mass falls outside the top-512 tiles). *`v0.2` fix:* add a pinned top-1,024 high-frequency token cache (or 2-bit Planes 0+1 screening) to bring `D_KL < 0.05` for high-temperature sampling.
+- **`lm_head` Screening Tail Distribution (`D_KL`):** Base `M = 512` Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) with mean Top-50 `D_KL = 0.0926`. Enabling the new **pinned top-8,192 BPE hot-token cache** (`--pin-tokens 8192`) cuts mean Top-50 `D_KL` to **`0.0436`** (`< 0.05`) with **99.50% Top-1 / 98.70% Top-5** (BF16 Stage-2) while still skipping **85.63% DRAM** (`67.08 MB`, `INT8 W8A16`).
 - **Single-Document Top-1 Prefill Scope:** Experiment 3 validates single-document (`k = 1`) KV-page loading with clean RoPE offsets. *`v0.2` roadmap:* multi-document (`k > 1`) CacheBlend-style selective recomputation + `llama.cpp` / `ggml` plugin integration backed by `io_uring` lookahead prefetching.
 - **FFN 85% Tile Sparsity Validation:** Experiment 4A validates the hardware kernel latency (`0.258 ms`, `2.51×` over VNNI INT8) and exact 0-bit arithmetic equivalence of the 3-plane layout. Full end-to-end reasoning accuracy under 85% sparse FFN routing requires QAT/distillation calibration (*`v0.2` / `v1.0` roadmap*).
 

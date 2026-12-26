@@ -90,6 +90,46 @@ def cosine_cluster_tiles_16(
     return perm, clustered_cos, random_cos
 
 
+def build_pinned_hot_tokens(
+    vocab_size: int,
+    n_pin: int = 1024,
+    token_freqs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Return indices of the `n_pin` highest-frequency vocabulary tokens to always
+    refine in Stage-2 alongside dynamic Plane-0 top-M tiles.
+
+    In BPE tokenizers (including Qwen2.5), low token IDs (0..n_pin-1) correspond
+    directly to the highest-frequency bytes, punctuation, and common subwords when
+    an external corpus frequency histogram is not provided.
+    """
+    k = max(0, min(int(n_pin), int(vocab_size)))
+    if k == 0:
+        return torch.empty(0, dtype=torch.long)
+    if token_freqs is not None:
+        return torch.topk(token_freqs.float(), k).indices.to(torch.long)
+    return torch.arange(k, dtype=torch.long)
+
+
+def merge_stage2_candidates(
+    top_tiles: torch.Tensor,
+    perm: torch.Tensor,
+    inv_perm: torch.Tensor,
+    pinned_orig_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Merge dynamic Stage-1 top-M tile row indices (in permuted tile space) with
+    optional pinned hot-token IDs (in original vocab space), returning unique
+    permuted row indices for Stage-2 refinement.
+    """
+    row_offsets = torch.arange(16, dtype=torch.long).unsqueeze(0)
+    sr = (top_tiles.unsqueeze(1) * 16 + row_offsets).reshape(-1)
+    if pinned_orig_ids is None or pinned_orig_ids.numel() == 0:
+        return sr
+    pinned_perm = inv_perm[pinned_orig_ids]
+    return torch.unique(torch.cat([sr, pinned_perm], dim=0))
+
+
 def load_lm_head_lib(lib_path: Path | None = None) -> ctypes.CDLL:
     """Load the compiled libzllm_lm_head.so shared library."""
     path = lib_path or LM_HEAD_LIB_PATH
