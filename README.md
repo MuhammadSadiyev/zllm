@@ -1,6 +1,14 @@
 # zLLM (`v0.1`)
 
+[![CI](https://github.com/MuhammadSadiyev/zllm/actions/workflows/ci.yml/badge.svg)](https://github.com/MuhammadSadiyev/zllm/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/MuhammadSadiyev/zllm)](https://github.com/MuhammadSadiyev/zllm/releases/tag/v0.1.0)
+
 **Hardware-native CPU + NVMe acceleration for local LLMs — 21.5× faster RAG prefill, 6.86× faster `lm_head` projection, and 12.9× faster FFN decode kernels on commodity CPUs.**
+
+<p align="center">
+  <img src="docs/assets/benchmark_terminal.svg" alt="zLLM v0.1 Verified CPU + NVMe Benchmark Terminal Output" width="100%" />
+</p>
 
 `zLLM` is a zero-dependency C (AVX-512 / AVX2 + OpenMP) and Python systems engine that eliminates the three biggest bottlenecks of local CPU LLM inference: redundant RAG prefill, dense FFN memory bandwidth, and giant vocabulary `lm_head` projections.
 
