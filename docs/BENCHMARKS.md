@@ -109,3 +109,12 @@ Measured on a commodity AVX2 laptop (**13th Gen Intel Core i5-13420H**, 8 cores 
 | `llama.cpp` (`b13717`, `Q4_K_M`, `tg32`) | **39.49 ± 2.60 tok/s** | Full end-to-end 1.5B decode (`ggml-cpu-alderlake`, 12t) |
 | `zLLM` AVX2 `VPSHUFB` Dense (0% sparse) | `0.304 ms` (`34.05` est. FFN tok/s) | 1.22× vs. INT8 baseline (`0.370 ms`) |
 | `zLLM` AVX2 `VPSHUFB` Sparse Local Top-K | **`0.113 ms`** (`91.61` est. FFN tok/s) | **3.27×** vs. INT8 (`0.370 ms`), **22.95×** vs. FP32 (`2.593 ms`); micro-benchmark pending QAT |
+
+### GPU Reference on NVIDIA GeForce RTX 4050 Laptop GPU (`-ngl 99`, CUDA 12.4, `llama.cpp b13717`)
+
+Same `Qwen/Qwen2.5-1.5B-Instruct` (`Q4_K_M`, `-ctk q8_0 -ctv q4_0 --flash-attn on`) offloaded to a 6 GiB laptop GPU:
+
+| Document Length | `llama.cpp` CUDA Re-Prefill TTFT | `zLLM` + `llama.cpp` CUDA TTFT | GPU Speedup | `zstd` Page Size | Exact Answer |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `1,147` tokens | `2,756.5 ms` (`2.76 s`) | **`210.5 ms`** (`70.0 ms` zstd + `40.9 ms` restore + `99.6 ms` query) | **13.09×** | `11.56 MiB` | `"Sendai"` |
+| `3,907` tokens | `7,818.7 ms` (`7.82 s`) | **`506.1 ms`** (`340.7 ms` zstd + `81.4 ms` restore + `84.0 ms` query) | **15.45×** | `37.88 MiB` | `"Sendai"` |

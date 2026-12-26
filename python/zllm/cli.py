@@ -180,6 +180,7 @@ def cmd_index(args: argparse.Namespace) -> int:
             threads=args.threads,
             ctk=args.ctk,
             ctv=args.ctv,
+            ngl=args.ngl,
             max_cache_gb=args.max_cache_gb,
         )
         return 0
@@ -352,6 +353,7 @@ def _ask_llama_cpp(
             threads=args.threads,
             ctk=manifest.get("ctk", "q8_0"),
             ctv=manifest.get("ctv", "q4_0"),
+            ngl=args.ngl,
         ) as srv, ODirectPageReader(page_file) as reader:
             t0 = time.perf_counter()
             aligned_bytes = reader.pread_aligned(entry["offset"], entry["aligned_len"])
@@ -478,6 +480,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--gguf", default="", help="Path to .gguf model (llama-cpp backend)")
     p_idx.add_argument("--llama-server", default="llama-server", help="Path to llama-server binary")
     p_idx.add_argument("--threads", type=int, default=0, help="CPU threads for llama-server (0 = auto)")
+    p_idx.add_argument("--ngl", type=int, default=0, help="GPU layers to offload in llama-server (0 = CPU-only, 99 = full GPU)")
     p_idx.add_argument("--ctk", default="q8_0", help="KV cache Key type for llama-server (e.g. q8_0, f16)")
     p_idx.add_argument("--ctv", default="q4_0", help="KV cache Value type for llama-server (e.g. q4_0, q8_0, f16)")
     p_idx.add_argument("--max-chars", type=int, default=4000, help="Max characters per document (0 = unlimited)")
@@ -491,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--gguf", default="", help="Override GGUF path from index manifest (llama-cpp backend)")
     p_ask.add_argument("--llama-server", default="llama-server", help="Path to llama-server binary")
     p_ask.add_argument("--threads", type=int, default=0, help="CPU threads for llama-server (0 = auto)")
+    p_ask.add_argument("--ngl", type=int, default=0, help="GPU layers to offload in llama-server (0 = CPU-only, 99 = full GPU)")
     p_ask.add_argument("--max-new-tokens", type=int, default=48, help="Maximum tokens to generate")
     p_ask.set_defaults(func=cmd_ask)
 

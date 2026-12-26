@@ -83,6 +83,7 @@ class ManagedLlamaServer:
         ctx_size: int = 4096,
         ctk: str = "q8_0",
         ctv: str = "q4_0",
+        ngl: int = 0,
         port: int = 0,
     ) -> None:
         self.gguf_path = str(Path(gguf_path).resolve())
@@ -92,6 +93,7 @@ class ManagedLlamaServer:
         self.ctx_size = ctx_size
         self.ctk = ctk
         self.ctv = ctv
+        self.ngl = ngl
         self.port = port or _find_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._proc: subprocess.Popen[bytes] | None = None
@@ -125,6 +127,8 @@ class ManagedLlamaServer:
             "--flash-attn", "on",
             "--no-warmup",
         ]
+        if self.ngl > 0:
+            cmd.extend(["-ngl", str(self.ngl)])
         self._proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -229,6 +233,7 @@ def index_docs_llama_cpp(
     threads: int = 0,
     ctk: str = "q8_0",
     ctv: str = "q4_0",
+    ngl: int = 0,
     max_cache_gb: float = 0.0,
 ) -> Dict[str, Any]:
     """Index documents into 64 KiB-aligned zstd-compressed llama.cpp KV-slot pages with sha256 reuse & LRU cap."""
@@ -290,6 +295,7 @@ def index_docs_llama_cpp(
                     threads=threads,
                     ctk=ctk,
                     ctv=ctv,
+                    ngl=ngl,
                 )
                 if need_compute
                 else None
