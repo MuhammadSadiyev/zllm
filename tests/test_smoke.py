@@ -26,6 +26,11 @@ from zllm.cli import (  # noqa: E402
     select_lru_evictions,
 )
 from zllm.llama_cpp_backend import pack_llama_slot_page, unpack_llama_slot_page  # noqa: E402
+from zllm.qat import (  # noqa: E402
+    BitPlaneLinear,
+    export_bitplane_layer_packed,
+    quantize_3plane_dyadic,
+)
 from zllm.lm_head import (  # noqa: E402
     build_pinned_hot_tokens,
     cosine_cluster_tiles_16,
@@ -165,3 +170,35 @@ def test_sha256_invalidation_and_lru_eviction() -> None:
     evicted = select_lru_evictions(meta, max_cache_gb=2.0)
     assert evicted == ["old.txt"]
     assert select_lru_evictions(meta, max_cache_gb=0.0) == []
+
+
+def test_qat_bitplane_linear_forward_backward_and_pack() -> None:
+    torch.manual_seed(7)
+    lin = torch.nn.Linear(256, 64, bias=False)
+    x = torch.randn((2, 8, 256), requires_grad=True)
+
+    # Dense 3-plane QAT check
+    bp_dense = BitPlaneLinear.from_linear(lin, keep_ratio=1.0, quant_act=True)
+    y_dense = bp_dense(x)
+    assert y_dense.shape == (2, 8, 64)
+    y_dense.sum().backward()
+    assert bp_dense.weight.grad is not None and bp_dense.weight.grad.abs().sum().item() > 0
+
+    # Verify quantized levels belong strictly to {-7, -5, -3, -1, +1, +3, +5, +7} * scale
+    w_p0, w_p12, q_idx, sc = quantize_3plane_dyadic(bp_dense.weight)
+    assert int(q_idx.min().item()) >= 0 and int(q_idx.max().item()) <= 7
+    assert sc.dtype == torch.float16
+    assert (w_p0 + w_p12).shape == bp_dense.weight.shape
+
+    # 2-phase 25%-active tile-sparse check (matches csrc/bitplane_ffn.c)
+    bp_sparse = BitPlaneLinear.from_linear(lin, keep_ratio=0.25, quant_act=True)
+    y_sparse = bp_sparse(x.detach())
+    assert y_sparse.shape == (2, 8, 64)
+    y_sparse.sum().backward()
+    assert bp_sparse.weight.grad is not None and bp_sparse.weight.grad.abs().sum().item() > 0
+
+    # Binary C-kernel packing size check: 4 tiles x 2 groups
+    packed = export_bitplane_layer_packed(bp_sparse)
+    assert len(packed["plane0"]) == 4 * 2 * 256
+    assert len(packed["plane12"]) == 4 * 2 * 512
+    assert len(packed["scales_fp16"]) == 4 * 2 * 16 * 2
