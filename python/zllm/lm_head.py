@@ -23,7 +23,7 @@ import torch.nn.functional as F
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD_DIR = REPO_ROOT / "build"
 LM_HEAD_LIB_PATH = BUILD_DIR / "libzllm_lm_head.so"
-LM_HEAD_CLI_PATH = BUILD_DIR / "bench_lm_head_cli"
+LM_HEAD_CLI_PATH = BUILD_DIR / ("bench_lm_head_cli.exe" if os.name == "nt" else "bench_lm_head_cli")
 
 
 def fwht_inplace(x: torch.Tensor) -> torch.Tensor:

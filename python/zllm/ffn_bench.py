@@ -12,7 +12,7 @@ from typing import Any, Dict
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD_DIR = REPO_ROOT / "build"
 FFN_LIB_PATH = BUILD_DIR / "libzllm_ffn.so"
-FFN_CLI_PATH = BUILD_DIR / "bench_ffn_cli"
+FFN_CLI_PATH = BUILD_DIR / ("bench_ffn_cli.exe" if os.name == "nt" else "bench_ffn_cli")
 
 
 def load_ffn_lib(lib_path: Path | None = None) -> ctypes.CDLL:
