@@ -1,10 +1,10 @@
-# zLLM (`v0.1`)
+# zLLM (`v0.2`)
 
 [![CI](https://github.com/MuhammadSadiyev/zllm/actions/workflows/ci.yml/badge.svg)](https://github.com/MuhammadSadiyev/zllm/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/MuhammadSadiyev/zllm)](https://github.com/MuhammadSadiyev/zllm/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/MuhammadSadiyev/zllm)](https://github.com/MuhammadSadiyev/zllm/releases/latest)
 
-**Hardware-native CPU + NVMe acceleration for local LLMs — 21.5× faster RAG prefill, 6.86× faster `lm_head` projection, and 12.9× faster FFN decode kernels on commodity CPUs.**
+**Hardware-native CPU, GPU & NVMe acceleration for local LLMs — 13×–21.5× faster RAG prefill (CPU & CUDA GPU), 6.86× faster `lm_head` projection (`D_KL = 0.0436`), and 12.9× faster FFN decode kernels.**
 
 <p align="center">
   <img src="docs/assets/zllm_benchmark_race.gif" alt="1x Real-Time Benchmark Visualization: zLLM v0.2.1 + llama.cpp (0.27s) vs llama.cpp Q4_K_M re-prefill (5.03s)" width="100%" />
@@ -14,19 +14,20 @@
   <img src="docs/assets/benchmarks_v0_1.png" alt="zLLM v0.1 Verified CPU + NVMe Benchmarks (RAG Prefill, FFN Decode, lm_head)" width="100%" />
 </p>
 
-`zLLM` is a zero-dependency C (AVX-512 / AVX2 + OpenMP) and Python systems engine that eliminates the three biggest bottlenecks of local CPU LLM inference: redundant RAG prefill, dense FFN memory bandwidth, and giant vocabulary `lm_head` projections.
+`zLLM` is a zero-dependency C (AVX-512 / AVX2 + OpenMP) and Python systems engine that eliminates the three biggest bottlenecks of local LLM inference across commodity CPUs, consumer GPUs, and NVMe storage: redundant RAG prefill, dense FFN memory bandwidth, and giant vocabulary `lm_head` projections.
 
 ---
 
 ## Verified Benchmarks
 
-Measured on **AMD EPYC 9B45 (Zen 5), 2 vCPUs (`AVX-512 VPOPCNTDQ + VNNI + BF16`), 7.76 GiB RAM, CPU-only, Linux `6.12` (`O_DIRECT`)** using **`Qwen/Qwen2.5-1.5B-Instruct` (BF16)**. All numbers come directly from reproducible scripts in this repository (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for full methodology and raw tables).
+Measured on **AMD EPYC 9B45 (Zen 5, 2 vCPUs, AVX-512 `VPOPCNTDQ + VNNI + BF16`, Linux `6.12` `O_DIRECT`)**, **Intel Core i5-13420H (12t, AVX2)**, and **NVIDIA GeForce RTX 4050 Laptop GPU (`-ngl 99`, CUDA 12.4)** using **`Qwen/Qwen2.5-1.5B-Instruct`**. All numbers come directly from reproducible scripts in this repository (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for full methodology and raw tables).
 
-| Bottleneck | Baseline | `zLLM v0.1` Primitive | Latency | Speedup | Fidelity / Footprint |
+| Bottleneck | Baseline | `zLLM` Primitive | Latency | Speedup | Fidelity / Footprint |
 | :--- | :--- | :--- | ---: | ---: | :--- |
-| **RAG Prefill (TTFT)** | `zstd` Raw-Text RAG (`17,852.1 ms` p50) | **C2 `INT4-KV + zstd`** over `O_DIRECT` | **828.8 ms** p50 | **21.54×** | **97.0%** paraphrase acc (**0.0 pp** drop vs. BF16); `5.183 MiB`/dossier (`50.61 GiB` / 10k docs) |
-| **FFN Decode GEMV** (`8960 × 1536`) | AVX-512 FP32 FMA (`3.338 ms`) / VNNI INT8 (`0.647 ms`) | **3-Plane `AND+POPCNT` (`VPOPCNTDQ`)** + Local Top-K (85% sparse) | **0.258 ms** | **12.94×** vs. FP32 / **2.51×** vs. INT8 | Exact 0-bit equivalence vs. scalar; **~40.12 tok/s** est. 1.5B FFN on 2 vCPUs |
-| **`lm_head` Output** (`151,936 × 1536`, zero training) | AVX-512 BF16 `vdpbf16ps` (`33.08 ms`, `466.75 MB`) | **FWHT Plane-0 Screen + INT8 W8A16** (`M = 512`, 5.39% vocab) | **4.82 ms** | **6.86×** | **98.50%** Top-1 (**99.00%** w/ BF16 Stage-2 at **6.13×**); **87.92%** DRAM skipped (`56.37 MB`) |
+| **RAG Prefill (Zen 5 CPU)** | `zstd` Raw-Text RAG (`17,852.1 ms` p50) | **C2 `INT4-KV + zstd`** over `O_DIRECT` | **828.8 ms** p50 | **21.54×** | **97.0%** paraphrase acc (**0.0 pp** drop vs. BF16); `5.183 MiB`/doc (`50.61 GiB` / 10k docs) |
+| **RAG Prefill (i5 CPU & RTX 4050 GPU)** | `llama.cpp` `Q4_K_M`: `5.03 s` (CPU) / `7.82 s` (GPU, 3.9k tok) | **`zLLM` + `llama.cpp`** (`--ngl 0` / `--ngl 99`) | **273 ms** (CPU) / **506 ms** (GPU) | **18.4×** (CPU) / **15.5×** (GPU) | Exact `'Sendai'`; **2.27×** smaller KV than `llama.cpp` `q8_0/q4_0` (while `q4_0/q4_0` degenerates) |
+| **FFN Decode GEMV** (`8960 × 1536`) | AVX-512 FP32 (`3.338 ms`) / VNNI INT8 (`0.647 ms`) | **3-Plane `AND+POPCNT` (`VPOPCNTDQ`)** + Local Top-K (85% sparse) | **0.258 ms** (Zen 5) / **0.113 ms** (i5 AVX2) | **12.94×** FP32 / **2.51×–3.27×** INT8 | Exact 0-bit equivalence vs. scalar; **~40.1 tok/s** (2 vCPU) / **~91.6 tok/s** (i5) est. FFN |
+| **`lm_head` Output** (`151,936 × 1536`, zero training) | AVX-512 BF16 `vdpbf16ps` (`33.08 ms`, `466.75 MB`) | **FWHT Plane-0 + INT8 W8A16** (`M = 512` + `PIN8192`) | **4.82 ms** | **6.86×** | **98.5%** Top-1 (**99.5%** BF16); **`D_KL = 0.0436`** (`< 0.05`); **85.6%–87.9%** DRAM skipped |
 
 ---
 
@@ -59,9 +60,10 @@ Measured on **AMD EPYC 9B45 (Zen 5), 2 vCPUs (`AVX-512 VPOPCNTDQ + VNNI + BF16`)
 ```bash
 pip install -e ".[rag]"
 
-# Option A: Fast llama.cpp backend (273 ms TTFT on 1,146-token doc = 18.4x faster than llama.cpp re-prefill)
-zllm index ./my_docs/ --out ./my_index/ --backend llama-cpp --gguf /path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf
-zllm ask ./my_index/ "Where is Project Aegis-0000 headquartered?"
+# Option A: Fast llama.cpp backend — CPU (273 ms, 18.4x) or CUDA/Metal GPU (`--ngl 99`: 210-506 ms, 13.1x-15.5x)
+# Supports sha256 incremental re-indexing and `--max-cache-gb` LRU eviction cap
+zllm index ./my_docs/ --out ./my_index/ --backend llama-cpp --gguf /path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf --ngl 99 --max-cache-gb 10
+zllm ask ./my_index/ "Where is Project Aegis-0000 headquartered?" --ngl 99
 
 # Option B: PyTorch BF16 C2 INT4-KV + zstd backend
 zllm index ./my_docs/ --out ./my_index/
@@ -91,9 +93,9 @@ python3 benchmarks/bench_lm_head.py --model Qwen/Qwen2.5-1.5B-Instruct
 
 ---
 
-## Honest `v0.1` Limitations & Roadmap
+## Current Limitations & Roadmap (`v0.2` → `v1.0`)
 
-`zLLM v0.1` is a **modular systems and kernel research engine**, not yet a drop-in replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
+`zLLM` is a **modular systems and kernel engine** with a working `zllm index`/`zllm ask` CLI (`pytorch` + `llama-cpp` CPU/GPU backends), not yet a monolithic replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
 
 - **`lm_head` Screening Tail Distribution (`D_KL`):** Base `M = 512` Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) with mean Top-50 `D_KL = 0.0926`. Enabling the new **pinned top-8,192 BPE hot-token cache** (`--pin-tokens 8192`) cuts mean Top-50 `D_KL` to **`0.0436`** (`< 0.05`) with **99.50% Top-1 / 98.70% Top-5** (BF16 Stage-2) while still skipping **85.63% DRAM** (`67.08 MB`, `INT8 W8A16`).
 - **Single-Document Top-1 Prefill Scope:** Experiment 3 validates single-document (`k = 1`) KV-page loading with clean RoPE offsets. *`v0.2` roadmap:* multi-document (`k > 1`) CacheBlend-style selective recomputation + `llama.cpp` / `ggml` plugin integration backed by `io_uring` lookahead prefetching.
