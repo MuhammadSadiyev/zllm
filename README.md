@@ -6,6 +6,12 @@
 
 **Hardware-native CPU + NVMe acceleration for local LLMs — 21.5× faster RAG prefill, 6.86× faster `lm_head` projection, and 12.9× faster FFN decode kernels on commodity CPUs.**
 
+<p align="center">
+  <img src="docs/assets/rag_demo.gif" alt="Real CPU-only Qwen2.5-1.5B RAG prefill: Baseline 172.75s vs zLLM C2 INT4-KV 1.75s on Intel i5-13420H" width="100%" />
+  <br />
+  <sub>Real local run on Intel Core i5-13420H (CPU-only, Qwen2.5-1.5B BF16, 1,181 tokens) reproduced with <code>python3 benchmarks/demo_rag_split.py</code>.</sub>
+</p>
+
 `zLLM` is a zero-dependency C (AVX-512 / AVX2 + OpenMP) and Python systems engine that eliminates the three biggest bottlenecks of local CPU LLM inference: redundant RAG prefill, dense FFN memory bandwidth, and giant vocabulary `lm_head` projections.
 
 ---
