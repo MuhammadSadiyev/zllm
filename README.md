@@ -1,0 +1,78 @@
+# zLLM (`v0.1`)
+
+**Hardware-native CPU + NVMe acceleration for local LLMs — 21.5× faster RAG prefill, 6.86× faster `lm_head` projection, and 12.9× faster FFN decode kernels on commodity CPUs.**
+
+`zLLM` is a zero-dependency C (AVX-512 / AVX2 + OpenMP) and Python systems engine that eliminates the three biggest bottlenecks of local CPU LLM inference: redundant RAG prefill, dense FFN memory bandwidth, and giant vocabulary `lm_head` projections.
+
+---
+
+## Verified Benchmarks
+
+Measured on **AMD EPYC 9B45 (Zen 5), 2 vCPUs (`AVX-512 VPOPCNTDQ + VNNI + BF16`), 7.76 GiB RAM, CPU-only, Linux `6.12` (`O_DIRECT`)** using **`Qwen/Qwen2.5-1.5B-Instruct` (BF16)**. All numbers come directly from reproducible scripts in this repository (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for full methodology and raw tables).
+
+| Bottleneck | Baseline | `zLLM v0.1` Primitive | Latency | Speedup | Fidelity / Footprint |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| **RAG Prefill (TTFT)** | `zstd` Raw-Text RAG (`17,852.1 ms` p50) | **C2 `INT4-KV + zstd`** over `O_DIRECT` | **828.8 ms** p50 | **21.54×** | **97.0%** paraphrase acc (**0.0 pp** drop vs. BF16); `5.183 MiB`/dossier (`50.61 GiB` / 10k docs) |
+| **FFN Decode GEMV** (`8960 × 1536`) | AVX-512 FP32 FMA (`3.338 ms`) / VNNI INT8 (`0.647 ms`) | **3-Plane `AND+POPCNT` (`VPOPCNTDQ`)** + Local Top-K (85% sparse) | **0.258 ms** | **12.94×** vs. FP32 / **2.51×** vs. INT8 | Exact 0-bit equivalence vs. scalar; **~40.12 tok/s** est. 1.5B FFN on 2 vCPUs |
+| **`lm_head` Output** (`151,936 × 1536`, zero training) | AVX-512 BF16 `vdpbf16ps` (`33.08 ms`, `466.75 MB`) | **FWHT Plane-0 Screen + INT8 W8A16** (`M = 512`, 5.39% vocab) | **4.82 ms** | **6.86×** | **98.50%** Top-1 (**99.00%** w/ BF16 Stage-2 at **6.13×**); **87.92%** DRAM skipped (`56.37 MB`) |
+
+---
+
+## How It Works (3 Hardware-Native Primitives)
+
+### 1. Prefill Acceleration: `INT4-KV + zstd` Pages over `O_DIRECT` (`python/zllm/kv_codec.py`, `nvme_store.py`)
+- Real `Qwen2.5-1.5B-Instruct` KV tensors exhibit **`20.88×` channel-wise Key outliers** and extreme attention-sink sensitivity on tokens `0..3`—naive per-token quantization collapses QA accuracy to ~36–41%.
+- `zLLM` uses **KIVI-style per-channel asymmetric INT4 Keys + 4 exact BF16 attention-sink tokens + per-token asymmetric group-128 INT4 Values + `zstd` (level 3)** packed into **64 KiB-aligned NVMe pages** read via Linux `O_DIRECT` (`posix_memalign` + `pread`).
+- Cuts KV footprint **4.36×** vs. BF16 (`22.61 MiB → 5.183 MiB` per ~827-token dossier), loads + dequantizes in **43.47 ms** p50, and eliminates full-document prefill for a **21.54×** E2E TTFT speedup with **0.0 pp** paraphrase accuracy loss.
+
+### 2. FFN Decode: 3-Plane `AND+POPCNT` (`VPOPCNTDQ`) + Per-Core Local Top-K (`csrc/bitplane_ffn.c`)
+- Weights are stored in a **bit-plane-first, 64B-aligned, 16-neuron tiled layout** (`Plane 0` = sign, `Planes 1–2` = dyadic refinement, group-128 FP16 scales).
+- On Zen 5 / AVX-512 CPUs, bit-serial `AND+POPCNT` (`_mm512_popcnt_epi64`) over bit-sliced INT8 activations outperforms `VPSHUFB` LUT by **2.13×** in dense mode (`0.360 ms` vs. `0.766 ms`) and **1.13×** in sparse mode (`0.258 ms` vs. `0.292 ms`), while `VPSHUFB` is retained as a compile-time AVX2 fallback.
+- **Per-Core Local Top-K** scans `Plane 0` (100% tiles) and refines only the top-25% tiles per thread with `Planes 1–2`, eliminating cross-thread barriers and global sorting overhead.
+
+### 3. Output Head: Zero-Training FWHT Plane-0 Screening + INT8 W8A16 (`csrc/lm_head_screen.c`, `python/zllm/lm_head.py`)
+- Offline randomized Fast Walsh-Hadamard Transform (`1536 → 2048`) spreads channel outliers, and vocabulary rows are grouped into `9,496` 16-row cosine-clustered tiles.
+- **Stage 1** scans all tiles using 1-bit `Plane 0` (`VPOPCNTDQ`, `3.92 ms`, `43.76 MB`), retaining the exact BF16 Top-1 token **98.0%** of the time in the top `M = 256` tiles and **99.0%** in `M = 512`.
+- **Stage 2** refines only the surviving `M = 512` tiles (`5.39%` of vocab) using **per-row INT8 weights × FP32 activations (W8A16)**—crucial because `Qwen2.5-1.5B` final hidden states have a **21.14×** max/RMS outlier ratio that degrades naive `W8A8` VNNI to 94.0% Top-1.
+
+---
+
+## Quickstart
+
+### Prerequisites
+- Linux `x86_64` with `gcc` (OpenMP + AVX-512 recommended; AVX2/scalar fallbacks compile automatically)
+- Python `>= 3.10`, `numpy`, `torch`, `pytest` (and `transformers` + `libzstd` for full Qwen2.5 RAG/`lm_head` benchmarks)
+
+### Build, Test & Benchmark
+```bash
+# 1. Compile C shared libraries (libzllm_ffn.so, libzllm_lm_head.so) and benchmark CLIs
+make build
+
+# 2. Run fast CPU smoke tests (0-bit C kernel equivalence, KV codec roundtrip, O_DIRECT store, FWHT)
+pytest tests/test_smoke.py
+
+# 3. Run all C hardware micro-benchmarks
+./benchmarks/run_all.sh
+```
+
+To run the full `Qwen/Qwen2.5-1.5B-Instruct` accuracy & TTFT benchmarks (requires Hugging Face weights):
+```bash
+python3 benchmarks/bench_kv_prefill.py --model Qwen/Qwen2.5-1.5B-Instruct
+python3 benchmarks/bench_lm_head.py --model Qwen/Qwen2.5-1.5B-Instruct
+```
+
+---
+
+## Honest `v0.1` Limitations & Roadmap
+
+`zLLM v0.1` is a **modular systems and kernel research engine**, not yet a drop-in replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
+
+- **`lm_head` Screening Tail Distribution (`D_KL`):** At `M = 512`, Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) and **99.00% Top-1** (`BF16`), making it strong for greedy / low-temperature RAG and coding. However, mean Top-50 `D_KL` is **`0.0926`** (because `4.38%` of Top-50 tail probability mass falls outside the top-512 tiles). *`v0.2` fix:* add a pinned top-1,024 high-frequency token cache (or 2-bit Planes 0+1 screening) to bring `D_KL < 0.05` for high-temperature sampling.
+- **Single-Document Top-1 Prefill Scope:** Experiment 3 validates single-document (`k = 1`) KV-page loading with clean RoPE offsets. *`v0.2` roadmap:* multi-document (`k > 1`) CacheBlend-style selective recomputation + `llama.cpp` / `ggml` plugin integration backed by `io_uring` lookahead prefetching.
+- **FFN 85% Tile Sparsity Validation:** Experiment 4A validates the hardware kernel latency (`0.258 ms`, `2.51×` over VNNI INT8) and exact 0-bit arithmetic equivalence of the 3-plane layout. Full end-to-end reasoning accuracy under 85% sparse FFN routing requires QAT/distillation calibration (*`v0.2` / `v1.0` roadmap*).
+
+---
+
+## License
+
+Apache License 2.0 — see [`LICENSE`](LICENSE).

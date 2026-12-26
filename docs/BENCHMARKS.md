@@ -1,0 +1,74 @@
+# zLLM `v0.1` — Complete Benchmark Methodology & Raw Results
+
+## Hardware & Software Environment
+
+| Component | Measured Specification |
+| :--- | :--- |
+| **OS / Kernel** | Linux `6.12.117+` (`x86_64`, glibc 2.36) inside KVM VM |
+| **CPU** | 2 vCPUs — AMD EPYC 9B45 (Zen 5: `avx2`, `fma`, `avx512f`, `avx512_vnni`, `avx512_vpopcntdq`, `avx512_bf16`) |
+| **Memory & Cache** | 7.76 GiB RAM (CPU-only), 32 MiB L3 cache |
+| **Storage** | 20 GiB `virtio-blk` volume (XFS), accessed via Linux `O_DIRECT` + `posix_memalign` (64 KiB aligned) |
+| **Compiler & Runtime** | `gcc -O3 -march=native -fopenmp`, `libzstd.so.1` (v1.5.4), PyTorch `2.16.0+cpu`, `transformers 5.27.1` |
+| **Evaluation Model** | `Qwen/Qwen2.5-1.5B-Instruct` (`28` layers, `d=1536`, `d_ff=8960`, 12Q/2KV GQA, `V=151,936`, BF16) |
+
+---
+
+## 1. Experiment 3: Precomputed Quantized KV-Cache Pages vs. Raw-Text (`zstd`) RAG
+
+- **Corpus:** 250 factual dossiers (~826.7 avg prefix tokens, ~849.7 avg full tokens) indexed by a hybrid sparse+dense entity router (`100.0%` top-1 doc retrieval, `0.178 ms` p50 latency).
+- **Queries:** 100 canonical QA + 100 paraphrased QA + 50 out-of-corpus/off-topic distractors.
+- **Critical Finding:** `Qwen2.5-1.5B-Instruct` exhibits **`20.88×` channel-wise Key outliers** (`|K|_max = 320.0`) plus extreme attention-sink sensitivity on tokens `0..3`. Preserving 4 BF16 attention-sink tokens + KIVI per-channel Key quantization restores full BF16 generation accuracy.
+
+### Latency & Accuracy
+
+| System | SSD Load + Deq / Decomp p50 | Query-Only TTFT p50 / p95 | E2E TTFT p50 / p95 | E2E Speedup | Cond. Gen Acc (Canon / Para) | Exact BF16 Match | Router-Gated Acc (Canon / Para) | Distractor Abstain% |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline A (`zstd` RAG, BF16)** | 0.017 ms | — | 17,852.1 / 20,682.4 ms | 1.00× | 99.0% / 97.0% | 100.0% | 84.0% / 94.0% | 94.0% |
+| **Proto C1 (`FP8-K + INT4-V`)** | 46.58 ms | 784.4 / 829.4 ms | 830.0 / 877.9 ms | 21.51× | 99.0% / 97.0% | 99.0% | 84.0% / 94.0% | 94.0% |
+| **Proto C2 (`INT4-KV + zstd`, Default)** | **43.47 ms** | 788.2 / 827.4 ms | **828.8 / 875.5 ms** | **21.54×** | **98.0% / 97.0%** | **95.0%** | **84.0% / 94.0%** | **94.0%** |
+
+### Storage Footprint & Scaling
+
+| System | Size / Dossier (827 tok) | Compression vs. BF16 KV | Expansion vs. `zstd` Text | 10,000 Dossiers | 100,000 Dossiers |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Baseline A (`zstd` Raw Text)** | 0.0019 MiB (`1.95 KiB`) | — | 1.0× | 0.019 GiB | 0.19 GiB |
+| Unquantized BF16 KV Cache | 22.61 MiB | 1.00× | 11,840× | 220.8 GiB | 2,208.0 GiB |
+| **Proto C1 (`FP8-K + INT4-V`)** | 8.790 MiB | 2.57× | 4,604× | 85.84 GiB | 858.4 GiB |
+| **Proto C2 (`INT4-KV + zstd`)** | **5.183 MiB** | **4.36×** | **2,715×** | **50.61 GiB** | **506.1 GiB** |
+
+---
+
+## 2. Experiment 4A: Bit-Plane FFN Kernel Shootout (`M = 8,960`, `K = 1,536`)
+
+- **Memory Pressure:** Rotated across `8` distinct matrices (`> 32 MiB` L3 cache for all formats), 40 iterations, 2 OpenMP threads.
+- **Correctness:** Exact 0-bit integer equivalence verified across Scalar, `VPSHUFB LUT`, and `AND+POPCNT (VPOPCNTDQ)`.
+
+| Kernel & Configuration | Sparsity | Schedule | Latency (ms) | Eff. BW (GB/s) | Speedup vs FP32 | Speedup vs INT8 | Est. 1.5B (tok/s) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **Baseline FP32 Dense** (`AVX-512 FMA`) | 0% | Static | 3.338 | 16.49 | 1.00× | 0.19× | 3.10 |
+| **Baseline INT8 Dense** (`AVX-512 VNNI`) | 0% | Static | 0.647 | 21.27 | 5.16× | 1.00× | 16.00 |
+| `VPSHUFB LUT` — Dense 3-Plane | 0% | Static | 0.766 | 7.02 | 4.36× | 0.84× | 13.51 |
+| `VPSHUFB LUT` — Sparse 2-Phase | 85% (top-25% tiles) | Static L2 | 0.319 | 8.77 | 10.46× | 2.03× | 32.45 |
+| `VPSHUFB LUT` — Sparse 2-Phase | 85% (top-25% tiles) | Dynamic Steal | 0.322 | 8.68 | 10.37× | 2.01× | 32.15 |
+| `VPSHUFB LUT` — Sparse 2-Phase | 85% (top-25% tiles) | Local Top-K | 0.292 | 9.58 | 11.43× | 2.22× | 35.45 |
+| `AND+POPCNT` (`VPOPCNTDQ`) — Dense 3-Plane | 0% | Static | 0.360 | 14.92 | 9.27× | 1.80× | 28.76 |
+| `AND+POPCNT` (`VPOPCNTDQ`) — Sparse 2-Phase | 85% (top-25% tiles) | Static L2 | 0.273 | 10.24 | 12.23× | 2.37× | 37.92 |
+| `AND+POPCNT` (`VPOPCNTDQ`) — Sparse 2-Phase | 85% (top-25% tiles) | Dynamic Steal | 0.281 | 9.95 | 11.88× | 2.30× | 36.84 |
+| **`AND+POPCNT` (`VPOPCNTDQ`) — Sparse 2-Phase** | **85% (top-25% tiles)** | **Local Top-K** | **0.258** | **10.84** | **12.94×** | **2.51×** | **40.12** |
+
+---
+
+## 3. Experiment 4B-v2: Zero-Training `lm_head` Plane-0 Screening (`151,936 × 1,536 → FWHT 2,048`)
+
+- **Setup:** 200 real final-layer hidden states from `Qwen/Qwen2.5-1.5B-Instruct`, `9,496` 16-row cosine-clustered tiles (intra-tile cosine `0.1263` vs. `0.1099` random). Stage-1 Plane-0 alone reads `43.76 MB` in `3.924 ms` and retains Top-1 at **98.00%** (`M = 256`) and **99.00%** (`M = 512`).
+- **Outlier Note:** Final-layer hidden states exhibit a **21.14×** max/RMS outlier ratio, capping dense per-token `W8A8` at `94.50%` Top-1 while `W8A16` achieves `99.50%` dense Top-1.
+
+| Mode | Top-1 Agree | Top-5 Recall | Top-50 KL (Mean / p95) | DRAM Read (MB) | BF16 Skipped | C Latency (ms) | Speedup vs BF16 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Exact BF16 `lm_head`** | 100.00% | 100.00% | 0.0000 / 0.0000 | 466.75 | 0.00% | 33.08 | 1.00× |
+| **Option 1a (`INT8 W8A8`, `M = 256`)** | 93.50% | 89.90% | 0.2015 / 1.0226 | 50.08 | 89.27% | 3.91 | 8.46× |
+| **Option 1a (`INT8 W8A8`, `M = 512`)** | 94.00% | 91.90% | 0.1030 / 0.4612 | 56.41 | 87.92% | 4.37 | 7.57× |
+| **Option 1b (`INT8 W8A16`, `M = 256`)** | 97.50% | 92.80% | 0.1926 / 0.9763 | 50.07 | 89.27% | 4.19 | 7.90× |
+| **Option 1b (`INT8 W8A16`, `M = 512`)** | **98.50%** | 95.90% | 0.0927 / 0.4250 | 56.37 | **87.92%** | 4.82 | **6.86×** |
+| **Option 2 (`Exact BF16`, `M = 256`)** | **98.00%** | 93.50% | 0.1929 / 0.9758 | 56.34 | **87.93%** | 4.52 | **7.32×** |
+| **Option 2 (`Exact BF16`, `M = 512`)** | **99.00%** | **96.90%** | 0.0926 / 0.4247 | 68.92 | **85.23%** | 5.40 | **6.13×** |
