@@ -1,0 +1,172 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\title{\textbf{zLLM: Hardware-Native CPU and NVMe Acceleration Primitives\\for Local LLM Inference}}
+\author{
+  Mukhammad Sadiev \\
+  \texttt{https://github.com/MuhammadSadiyev/zllm}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Deploying large language models (LLMs) on commodity CPU-only hardware is constrained by three distinct bottlenecks: repeated document prefill latency in retrieval-augmented generation (RAG), memory-bandwidth-bound feed-forward network (FFN) decode, and large-vocabulary output projections (\texttt{lm\_head}). We present \textbf{zLLM}, an open-source (Apache-2.0) C (AVX-512/AVX2 + OpenMP) and Python systems engine implementing three hardware-native primitives validated on \texttt{Qwen/Qwen2.5-1.5B-Instruct} (BF16) across an AMD EPYC 9B45 (Zen 5, 2 vCPUs, Linux \texttt{O\_DIRECT}) server and an Intel Core i5-13420H (AVX2, 12 threads) laptop. First, precomputed 64\,KiB-aligned \texttt{INT4-KV + zstd} NVMe pages---combining KIVI-style per-channel Key quantization with 4 exact BF16 attention-sink tokens---deliver a \textbf{21.54$\times$} end-to-end RAG TTFT speedup ($17{,}852.1$\,ms $\to$ $828.8$\,ms p50) with \textbf{97.0\%} paraphrase QA accuracy (0.0\,pp drop vs.\ BF16) at $5.183$\,MiB/dossier; on an Intel i5 laptop, the same page codec loads a 1,159-token KV page in $70.7$\,ms ($1.75$\,s total TTFT vs.\ $5.03$\,s for \texttt{llama.cpp} \texttt{Q4\_K\_M} re-prefilling). Second, a 3-plane dyadic bit-plane FFN GEMV kernel (\texttt{AND+POPCNT} via AVX-512 \texttt{VPOPCNTDQ}) with Per-Core Local Top-K achieves $0.360$\,ms dense (\textbf{1.80$\times$} vs.\ VNNI INT8) and $0.258$\,ms at 85\% tile sparsity (\textbf{2.51$\times$} vs.\ VNNI INT8, \textbf{12.94$\times$} vs.\ FP32 FMA), while automatically falling back to \texttt{VPSHUFB} LUT on AVX2 laptops ($0.113$\,ms, \textbf{3.27$\times$} vs.\ INT8). Third, zero-training two-stage \texttt{lm\_head} screening (randomized FWHT $1536 \to 2048$, 16-row cosine-clustered tiles, Stage-1 Plane-0 screening + Stage-2 \texttt{INT8 W8A16} refinement) cuts BF16 \texttt{lm\_head} latency by \textbf{6.86$\times$} ($33.08$\,ms $\to$ $4.82$\,ms) and skips \textbf{87.92\%} of DRAM traffic ($466.75$\,MB $\to$ $56.37$\,MB) at \textbf{98.50\%} Top-1 agreement. Adding a zero-training pinned top-8,192 BPE hot-token cache lowers mean Top-50 KL divergence from $0.0925$ to \textbf{0.0436} ($<0.05$) with \textbf{99.50\%} Top-1 / \textbf{98.70\%} Top-5 (BF16 Stage-2) while still skipping \textbf{85.63\%} DRAM (\texttt{W8A16}).
+\end{abstract}
+
+\section{Introduction}
+While GPU-centric inference engines optimize batched throughput on high-bandwidth memory (HBM), a large class of privacy-sensitive, edge, and on-premise deployments operate on commodity CPU + NVMe servers or laptops without discrete GPUs. On such machines, local RAG and token generation encounter three severe structural bottlenecks:
+
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Redundant RAG prefill:} Re-prefilling an 830-token document on a 2-vCPU server with \texttt{Qwen2.5-1.5B-Instruct} (BF16) takes $17.85$\,s before the first token is emitted; even quantized \texttt{llama.cpp} (\texttt{Q4\_K\_M}) takes $5.03$\,s on a 12-thread Intel i5 laptop for a 1,181-token document.
+  \item \textbf{Dense FFN decode bandwidth:} Matrix-vector products ($8960 \times 1536$) dominate per-token decode latency once weights exceed L3 cache capacity.
+  \item \textbf{Large-vocabulary \texttt{lm\_head} DRAM traffic:} Modern models use vocabularies exceeding $150{,}000$ tokens ($151{,}936 \times 1536$ in Qwen2.5), requiring $466.75$\,MB of BF16 weight reads per generated token.
+\end{enumerate}
+
+Rather than proposing a monolithic replacement for \texttt{llama.cpp}, \textbf{zLLM} isolates and validates three modular, reproducible C and Python primitives targeting these exact bottlenecks, alongside a working \texttt{zllm index}/\texttt{zllm ask} CLI. Figure~\ref{fig:overview} summarizes our verified server benchmarks.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../docs/assets/benchmarks_v0_1.png}
+  \caption{Verified CPU + NVMe benchmarks for \texttt{zLLM} on \texttt{Qwen/Qwen2.5-1.5B-Instruct} (BF16) using AMD EPYC 9B45 (Zen 5, 2 vCPUs, AVX-512 \texttt{VPOPCNTDQ} + \texttt{VNNI} + \texttt{BF16}, Linux \texttt{O\_DIRECT}).}
+  \label{fig:overview}
+\end{figure*}
+
+\section{Hardware \& Evaluation Setup}
+All server experiments were executed on a CPU-only KVM virtual machine equipped with \textbf{2 vCPUs of AMD EPYC 9B45 (Zen 5)} supporting \texttt{avx2}, \texttt{fma}, \texttt{avx512f}, \texttt{avx512\_vnni}, \texttt{avx512\_vpopcntdq}, and \texttt{avx512\_bf16}, $7.76$\,GiB RAM, $32$\,MiB L3 cache, Linux \texttt{6.12.117+}, and an XFS \texttt{virtio-blk} volume accessed via Linux \texttt{O\_DIRECT} with 64\,KiB \texttt{posix\_memalign} buffers. C kernels were compiled with \texttt{gcc -O3 -march=native -fopenmp}.
+
+To verify portability across consumer hardware without AVX-512, we also benchmarked on a \textbf{13th Gen Intel Core i5-13420H} laptop (8 cores / 12 threads, AVX2 + VNNI, no AVX-512, Windows \texttt{x86\_64}, \texttt{llvm-mingw} Clang 22.1.8) against the official \texttt{llama.cpp} \texttt{b13717} CPU release (\texttt{ggml-cpu-alderlake.dll}).
+
+All model evaluations use \texttt{Qwen/Qwen2.5-1.5B-Instruct} (28 layers, $d=1536$, $d_{\text{ff}}=8960$, 12Q/2KV GQA, $V=151{,}936$).
+
+\section{NVMe KV-Cache Prefill (\texttt{INT4-KV + zstd})}
+
+\subsection{Outlier & Attention-Sink Diagnosis}
+Naive per-token INT4 KV-cache quantization on \texttt{Qwen2.5-1.5B-Instruct} collapsed factual QA accuracy to $\approx 36\text{--}41\%$. Tensor inspection revealed two structural causes:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Channel-wise Key outliers:} Key tensors exhibit a \textbf{20.88$\times$} channel-wise outlier ratio ($|K|_{\max}=320.0$), so per-token scaling destroys dynamic range across normal channels.
+  \item \textbf{Attention sinks:} Tokens $0\ldots 3$ carry disproportionate attention mass~\cite{xiao2024streamingllm}; quantizing them degrades downstream retrieval accuracy.
+\end{itemize}
+
+\subsection{64\,KiB-Aligned Page Format (Proto C1 & C2)}
+To preserve exact BF16 quality while minimizing NVMe footprint, we pack each document's precomputed KV cache into 64\,KiB-aligned binary pages read directly via \texttt{O\_DIRECT} \texttt{pread()}:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Proto C1 (\texttt{FP8-K + INT4-V}):} First 4 tokens in exact BF16, mean-centered per-channel FP8 (\texttt{e4m3fn}) Keys, and per-token asymmetric group-128 INT4 Values.
+  \item \textbf{Proto C2 (\texttt{INT4-KV + zstd}, Default):} First 4 tokens in exact BF16, KIVI-style~\cite{liu2024kivi} per-channel asymmetric INT4 Keys, per-token asymmetric group-128 INT4 Values, and \texttt{zstd} (level 3) compression.
+\end{itemize}
+
+\subsection{Server RAG Results (250 Dossiers, 250 Queries)}
+On 250 factual dossiers ($\approx 826.7$ avg prefix tokens) evaluated over 100 canonical QA, 100 paraphrased QA, and 50 out-of-corpus distractor queries (with a hybrid router achieving 100.0\% top-1 doc retrieval in $0.178$\,ms p50), Table~\ref{tab:exp3} shows that Proto C2 cuts E2E TTFT p50 by \textbf{21.54$\times$} with \textbf{0.0\,pp} paraphrase accuracy loss and a \textbf{4.36$\times$} storage reduction vs.\ BF16 KV ($22.61$\,MiB $\to$ $5.183$\,MiB/dossier; $50.61$\,GiB for 10,000 dossiers).
+
+\begin{table}[t]
+\centering
+\scriptsize
+\caption{Exp 3: RAG prefill latency, accuracy, and storage on AMD Zen 5 (2 vCPUs, \texttt{Qwen2.5-1.5B-Instruct} BF16).}
+\label{tab:exp3}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+System & Load p50 & E2E p50 & Speedup & Para Acc & MiB/doc \\
+\midrule
+\texttt{zstd} RAG (BF16) & 0.02\,ms & 17,852.1\,ms & 1.00$\times$ & 97.0\% & 0.002 \\
+Proto C1 (FP8-K) & 46.58\,ms & 830.0\,ms & 21.51$\times$ & 97.0\% & 8.790 \\
+\textbf{Proto C2 (INT4+zstd)} & \textbf{43.47\,ms} & \textbf{828.8\,ms} & \textbf{21.54$\times$} & \textbf{97.0\%} & \textbf{5.183} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Comparison vs.\ \texttt{llama.cpp} \texttt{Q4\_K\_M} on AVX2 Laptop}
+To address the common objection that BF16 PyTorch is an unoptimized CPU baseline, we benchmarked \texttt{zLLM} C2 against official \texttt{llama.cpp b13717} (\texttt{Q4\_K\_M}, \texttt{ggml-cpu-alderlake.dll}) on the same Intel Core i5-13420H laptop (12 threads) for a 1,181-token RAG document ($1{,}159$ doc + $22$ query tokens):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{PyTorch BF16 raw-text RAG:} $172.75$\,s TTFT.
+  \item \textbf{\texttt{llama.cpp} \texttt{Q4\_K\_M} (\texttt{pp1181}):} $235.01 \pm 7.26$\,tok/s $\Rightarrow$ \textbf{$5.03$\,s} TTFT (\texttt{tg32} decode: $39.49 \pm 2.60$\,tok/s).
+  \item \textbf{\texttt{zLLM} C2 ($5.12$\,MiB page):} \textbf{$1.75$\,s} TTFT (\textbf{$70.7$\,ms} page load+deq + $1{,}674.7$\,ms PyTorch BF16 query) --- \textbf{2.88$\times$ faster than \texttt{llama.cpp} \texttt{Q4\_K\_M}} even before integrating into \texttt{ggml}.
+\end{itemize}
+
+\section{Bit-Plane FFN Decode Kernels}
+We evaluate a 3-plane dyadic bit-plane-first weight layout for FFN GEMV ($M=8960$, $K=1536$, rotated across 8 distinct matrices exceeding the $32$\,MiB L3 cache): 16-neuron contiguous 64B-aligned tiles ($560$ tiles), group-128 FP16 scales ($12$ groups), Plane 0 (sign), and Planes 1--2 (refinement), representing $w = s \cdot (4(2p_0-1) + 2(2p_1-1) + (2p_2-1))$. Exact 0-bit integer equivalence across Scalar, \texttt{VPSHUFB} LUT, and \texttt{AND+POPCNT} (\texttt{VPOPCNTDQ}) is verified in automated tests.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\caption{Exp 4A: FFN GEMV ($8960\times 1536$) on Zen 5 (2 threads) and AVX2 Intel i5-13420H (12 threads).}
+\label{tab:exp4a}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Kernel & Sparsity / Sched & Zen 5 & vs INT8 & i5 (AVX2) \\
+\midrule
+FP32 Dense (FMA) & 0\% / Static & 3.338\,ms & 0.19$\times$ & 2.593\,ms \\
+INT8 Dense (VNNI) & 0\% / Static & 0.647\,ms & 1.00$\times$ & 0.370\,ms \\
+\texttt{VPSHUFB} LUT & 0\% / Static & 0.766\,ms & 0.84$\times$ & 0.304\,ms \\
+\texttt{VPSHUFB} LUT & 85\% / Local Top-K & 0.292\,ms & 2.22$\times$ & \textbf{0.113\,ms} \\
+\texttt{VPOPCNTDQ} & 0\% / Static & 0.360\,ms & 1.80$\times$ & 0.385\,ms$^\dagger$ \\
+\textbf{\texttt{VPOPCNTDQ}} & \textbf{85\% / Local Top-K} & \textbf{0.258\,ms} & \textbf{2.51$\times$} & 0.271\,ms$^\dagger$ \\
+\bottomrule
+\end{tabular}
+\vspace{2pt}
+\raggedright\tiny $^\dagger$Scalar popcnt fallback on AVX2-only i5 (no \texttt{VPOPCNTDQ}); \texttt{VPSHUFB} wins at $3.27\times$ vs INT8.
+\end{table}
+
+Table~\ref{tab:exp4a} exposes an important ISA-dependent crossover: on Zen 5 AVX-512, \texttt{VPSHUFB} LUT saturates shuffle ports and trails \texttt{VPOPCNTDQ} by $2.13\times$ dense ($0.766$\,ms vs.\ $0.360$\,ms). With Per-Core Local Top-K (eliminating cross-thread barriers and global sorting), \texttt{VPOPCNTDQ} reaches \textbf{$0.258$\,ms} (\textbf{12.94$\times$} vs.\ FP32, \textbf{2.51$\times$} vs.\ VNNI INT8, $\approx 40.12$\,tok/s est.\ 1.5B FFN on 2 vCPUs). Conversely, on an AVX2-only laptop without \texttt{VPOPCNTDQ}, the compile-time \texttt{VPSHUFB} fallback wins at \textbf{$0.113$\,ms} (\textbf{3.27$\times$} vs.\ INT8, $\approx 91.61$\,tok/s est.).
+
+\section{Zero-Training \texttt{lm\_head} Screening}
+For $V=151{,}936$ and $D=1536$, dense AVX-512 BF16 \texttt{vdpbf16ps} takes $33.08$\,ms and reads $466.75$\,MB per token. We accelerate \texttt{lm\_head} without any training:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Offline preparation:} Apply a randomized Fast Walsh-Hadamard Transform ($1536 \to 2048$)~\cite{tseng2024quip} to spread weight outliers, and group rows into $9{,}496$ cosine-clustered 16-row tiles (intra-tile cosine $0.1263$ vs.\ $0.1099$ random).
+  \item \textbf{Stage 1 (1-bit Plane-0):} Scan all $9{,}496$ tiles via \texttt{VPOPCNTDQ} ($3.924$\,ms, $43.76$\,MB). Across 200 real final-layer hidden states from 15 diverse prompts, exact BF16 Top-1 survives in top-$M=512$ tiles ($5.39\%$ of vocab) \textbf{99.0\%} of the time.
+  \item \textbf{Stage 2 (\texttt{INT8 W8A16} + Pinned Hot-Token Cache):} Final hidden states exhibit a \textbf{21.14$\times$} max/RMS outlier ratio, capping \texttt{W8A8} VNNI at $94.0\%$ Top-1. Using per-row INT8 weights $\times$ FP32 activations (\texttt{W8A16}) restores \textbf{98.50\%} Top-1 at \textbf{$4.82$\,ms} (\textbf{6.86$\times$}, \textbf{87.92\%} DRAM skipped). To lower tail KL divergence below $0.05$ for high-temperature sampling, we additionally pin the lowest $K_{\text{pin}}$ BPE token IDs (highest-frequency bytes, punctuation, and common subwords) into Stage-2.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\scriptsize
+\caption{Exp 4B-v2 \& v0.2 pinned hot-token ablation (200 real hidden states, \texttt{Qwen2.5-1.5B-Instruct}, $M=512$).}
+\label{tab:exp4b}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Mode & Top-1 & Top-5 & KL Mean/p95 & DRAM & Skip \\
+\midrule
+Exact BF16 & 100.0\% & 100.0\% & 0.000 / 0.000 & 466.8\,MB & 0.0\% \\
+\texttt{W8A8} VNNI & 94.0\% & 91.9\% & 0.103 / 0.461 & 56.4\,MB & 87.9\% \\
+\texttt{W8A16} (no pin) & 98.5\% & 95.9\% & 0.093 / 0.425 & 56.4\,MB & 87.9\% \\
+\texttt{W8A16} + PIN1024 & 98.0\% & 96.0\% & 0.076 / 0.332 & 57.4\,MB & 87.7\% \\
+\texttt{W8A16} + PIN4096 & 98.0\% & 96.7\% & 0.058 / 0.288 & 61.4\,MB & 86.8\% \\
+\textbf{\texttt{W8A16} + PIN8192} & \textbf{98.0\%} & \textbf{97.1\%} & \textbf{0.044 / 0.237} & \textbf{67.1\,MB} & \textbf{85.6\%} \\
+\textbf{BF16 + PIN8192} & \textbf{99.5\%} & \textbf{98.7\%} & \textbf{0.043 / 0.237} & \textbf{90.3\,MB} & \textbf{80.7\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As shown in Table~\ref{tab:exp4b}, pinning $8{,}192$ frequent BPE tokens cuts mean Top-50 $D_{\text{KL}}$ by $>2.1\times$ to \textbf{0.0436} ($<0.05$) while still skipping \textbf{85.63\%} of BF16 DRAM traffic.
+
+\section{Limitations & Future Work}
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Modular scope:} \texttt{zLLM} provides a working \texttt{zllm index}/\texttt{zllm ask} CLI and standalone C kernels, not yet a fused \texttt{llama.cpp} replacement. Integrating C2 KV pages and \texttt{lm\_head} screening into \texttt{ggml} is our primary next step.
+  \item \textbf{Single-document prefill:} Exp 3 validates top-1 document ($k=1$) KV-page loading; multi-document ($k>1$) CacheBlend-style~\cite{yao2024cacheblend} selective recomputation is planned next.
+  \item \textbf{Sparse FFN accuracy:} Exp 4A validates kernel latency and exact 0-bit integer equivalence; end-to-end reasoning accuracy at 85\% tile sparsity requires QAT/distillation validation.
+\end{itemize}
+
+\begin{thebibliography}{9}
+\bibitem{liu2024kivi} Z. Liu et al., ``KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache,'' \textit{ICML}, 2024.
+\bibitem{xiao2024streamingllm} G. Xiao et al., ``Efficient Streaming Language Models with Attention Sinks,'' \textit{ICLR}, 2024.
+\bibitem{yao2024cacheblend} J. Yao et al., ``CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion,'' \textit{EuroSys}, 2025.
+\bibitem{tseng2024quip} A. Tseng et al., ``QuIP\#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks,'' \textit{ICML}, 2024.
+\bibitem{qwen25} Qwen Team, ``Qwen2.5 Technical Report,'' \textit{arXiv:2412.15115}, 2024.
+\bibitem{llamacpp} G. Gerganov et al., ``llama.cpp: LLM inference in C/C++,'' GitHub, 2023--2026.
+\end{thebibliography}
+
+\end{document}
