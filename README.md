@@ -7,6 +7,10 @@
 **Hardware-native CPU + NVMe acceleration for local LLMs — 21.5× faster RAG prefill, 6.86× faster `lm_head` projection, and 12.9× faster FFN decode kernels on commodity CPUs.**
 
 <p align="center">
+  <img src="docs/assets/zllm_benchmark_race.gif" alt="1x Real-Time Benchmark Visualization: zLLM v0.2.1 + llama.cpp (0.27s) vs llama.cpp Q4_K_M re-prefill (5.03s)" width="100%" />
+</p>
+
+<p align="center">
   <img src="docs/assets/benchmarks_v0_1.png" alt="zLLM v0.1 Verified CPU + NVMe Benchmarks (RAG Prefill, FFN Decode, lm_head)" width="100%" />
 </p>
 
