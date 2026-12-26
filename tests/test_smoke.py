@@ -20,6 +20,7 @@ from zllm.kv_codec import (  # noqa: E402
     encode_kv_c2,
 )
 from zllm.cli import build_tfidf_index, route_top_doc  # noqa: E402
+from zllm.llama_cpp_backend import pack_llama_slot_page, unpack_llama_slot_page  # noqa: E402
 from zllm.lm_head import (  # noqa: E402
     build_pinned_hot_tokens,
     cosine_cluster_tiles_16,
@@ -132,3 +133,13 @@ def test_cli_tfidf_router() -> None:
     best_id, score = route_top_doc("Where is Project Aegis located?", tfidf)
     assert best_id == "aegis.txt"
     assert score > 0.0
+
+
+def test_llama_slot_page_roundtrip() -> None:
+    raw = bytes(range(256)) * 512  # 128 KiB synthetic slot payload
+    zstd = NativeZstd(level=3)
+    page, raw_len = pack_llama_slot_page(raw, zstd=zstd)
+    assert len(page) % PAGE_ALIGN == 0
+    assert raw_len <= len(page)
+    recovered = unpack_llama_slot_page(page, zstd=zstd)
+    assert recovered == raw

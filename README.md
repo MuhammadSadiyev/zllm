@@ -55,13 +55,15 @@ Measured on **AMD EPYC 9B45 (Zen 5), 2 vCPUs (`AVX-512 VPOPCNTDQ + VNNI + BF16`)
 ```bash
 pip install -e ".[rag]"
 
-# 1. Precompute 64 KiB-aligned INT4-KV + zstd pages for your local .txt/.md/.pdf folder
-zllm index ./my_docs/ --out ./my_index/
-
-# 2. Ask questions without re-prefilling the document
+# Option A: Fast llama.cpp backend (273 ms TTFT on 1,146-token doc = 18.4x faster than llama.cpp re-prefill)
+zllm index ./my_docs/ --out ./my_index/ --backend llama-cpp --gguf /path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf
 zllm ask ./my_index/ "Where is Project Aegis-0000 headquartered?"
 
-# 3. Run the compiled C Bit-Plane FFN benchmark on your CPU
+# Option B: PyTorch BF16 C2 INT4-KV + zstd backend
+zllm index ./my_docs/ --out ./my_index/
+zllm ask ./my_index/ "Where is Project Aegis-0000 headquartered?"
+
+# Run the compiled C Bit-Plane FFN benchmark on your CPU
 zllm bench --iters 20
 ```
 

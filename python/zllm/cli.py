@@ -19,6 +19,11 @@ from typing import Any, Dict, List, Tuple
 
 from .ffn_bench import run_ffn_benchmark
 from .kv_codec import NativeZstd, decode_kv_c2, encode_kv_c2, extract_kv_tensors
+from .llama_cpp_backend import (
+    ManagedLlamaServer,
+    index_docs_llama_cpp,
+    unpack_llama_slot_page,
+)
 from .nvme_store import ODirectPageReader, ODirectPageWriter
 
 DEFAULT_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
@@ -122,13 +127,30 @@ def _collect_documents(source: Path, max_chars: int) -> List[Tuple[str, str]]:
 
 
 def cmd_index(args: argparse.Namespace) -> int:
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
     src = Path(args.source)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     docs = _collect_documents(src, max_chars=args.max_chars)
+
+    if args.backend == "llama-cpp":
+        if not args.gguf:
+            raise ValueError("`--gguf /path/to/model.gguf` is required when `--backend llama-cpp` is used.")
+        print(f"[zllm] Found {len(docs)} document(s). Indexing via llama-server ({args.gguf})...")
+        index_docs_llama_cpp(
+            docs=docs,
+            out_dir=out_dir,
+            gguf_path=args.gguf,
+            format_prefix_fn=_format_prefix,
+            tfidf_index=build_tfidf_index(docs),
+            llama_server_bin=args.llama_server,
+            threads=args.threads,
+            ctk=args.ctk,
+            ctv=args.ctv,
+        )
+        return 0
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     print(f"[zllm] Found {len(docs)} document(s). Loading {args.model} (BF16, CPU)...")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
@@ -185,22 +207,74 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_ask(args: argparse.Namespace) -> int:
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+def _ask_llama_cpp(
+    manifest: Dict[str, Any],
+    page_file: Path,
+    doc_id: str,
+    score: float,
+    route_ms: float,
+    args: argparse.Namespace,
+) -> int:
+    import tempfile
 
+    entry = manifest["docs"][doc_id]
+    gguf_path = args.gguf or manifest["gguf"]
+    zstd = NativeZstd(level=3)
+    full_prompt = entry["prefix"] + _format_query(args.question)
+
+    with tempfile.TemporaryDirectory() as slot_tmp:
+        with ManagedLlamaServer(
+            gguf_path=gguf_path,
+            slot_save_dir=slot_tmp,
+            llama_server_bin=args.llama_server,
+            threads=args.threads,
+            ctk=manifest.get("ctk", "q8_0"),
+            ctv=manifest.get("ctv", "q4_0"),
+        ) as srv, ODirectPageReader(page_file) as reader:
+            t0 = time.perf_counter()
+            aligned_bytes = reader.pread_aligned(entry["offset"], entry["aligned_len"])
+            raw_slot = unpack_llama_slot_page(aligned_bytes, zstd=zstd)
+            slot_name = "active.slot"
+            (Path(slot_tmp) / slot_name).write_bytes(raw_slot)
+            load_deq_ms = (time.perf_counter() - t0) * 1000.0
+
+            res = srv.restore_slot_and_ask(slot_name, full_prompt, max_new_tokens=args.max_new_tokens)
+
+    ttft_ms = load_deq_ms + res["restore_ms"] + res["prompt_ms"]
+    print(
+        f"\nSource: {doc_id} (score={score:.3f}, {entry['tokens']} cached tokens, "
+        f"{entry['zllm_page_mib']:.2f} MiB zstd page, backend=llama-cpp)"
+    )
+    print(f"Answer: {res['content']}")
+    print(
+        f"Timing: route {route_ms:.2f} ms | page+zstd {load_deq_ms:.1f} ms | "
+        f"slot restore {res['restore_ms']:.1f} ms | query prefill {res['prompt_ms']:.1f} ms "
+        f"({res['prompt_n']} tok) | TTFT {ttft_ms:.1f} ms | "
+        f"decode {res['predicted_ms']:.1f} ms ({res['predicted_n']} tok @ {res['predicted_per_second']:.1f} tok/s)"
+    )
+    return 0
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
     index_dir = Path(args.index_dir)
     manifest_path = index_dir / "index.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"Index manifest not found at {manifest_path}. Run `zllm index` first.")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    model_id = args.model or manifest["model"]
     page_file = index_dir / manifest["page_file"]
 
     t_r0 = time.perf_counter()
     doc_id, score = route_top_doc(args.question, manifest["tfidf"])
     route_ms = (time.perf_counter() - t_r0) * 1000.0
+
+    if manifest.get("backend") == "llama-cpp":
+        return _ask_llama_cpp(manifest, page_file, doc_id, score, route_ms, args)
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_id = args.model or manifest["model"]
     entry = manifest["docs"][doc_id]
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -272,14 +346,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx = sub.add_parser("index", help="Precompute 64 KiB-aligned INT4-KV + zstd pages for documents")
     p_idx.add_argument("source", help="Path to a .txt/.md/.pdf file or directory of documents")
     p_idx.add_argument("--out", default="./zllm_index", help="Output index directory")
-    p_idx.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face model ID")
+    p_idx.add_argument("--backend", choices=["pytorch", "llama-cpp"], default="pytorch", help="Inference backend")
+    p_idx.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face model ID (pytorch backend)")
+    p_idx.add_argument("--gguf", default="", help="Path to .gguf model (llama-cpp backend)")
+    p_idx.add_argument("--llama-server", default="llama-server", help="Path to llama-server binary")
+    p_idx.add_argument("--threads", type=int, default=0, help="CPU threads for llama-server (0 = auto)")
+    p_idx.add_argument("--ctk", default="q8_0", help="KV cache Key type for llama-server (e.g. q8_0, f16)")
+    p_idx.add_argument("--ctv", default="q4_0", help="KV cache Value type for llama-server (e.g. q4_0, q8_0, f16)")
     p_idx.add_argument("--max-chars", type=int, default=4000, help="Max characters per document (0 = unlimited)")
     p_idx.set_defaults(func=cmd_index)
 
     p_ask = sub.add_parser("ask", help="Query a precomputed zLLM KV-page index")
     p_ask.add_argument("index_dir", help="Path to index directory created by `zllm index`")
     p_ask.add_argument("question", help="Question to answer")
-    p_ask.add_argument("--model", default="", help="Override model ID from index manifest")
+    p_ask.add_argument("--model", default="", help="Override model ID from index manifest (pytorch backend)")
+    p_ask.add_argument("--gguf", default="", help="Override GGUF path from index manifest (llama-cpp backend)")
+    p_ask.add_argument("--llama-server", default="llama-server", help="Path to llama-server binary")
+    p_ask.add_argument("--threads", type=int, default=0, help="CPU threads for llama-server (0 = auto)")
     p_ask.add_argument("--max-new-tokens", type=int, default=48, help="Maximum tokens to generate")
     p_ask.set_defaults(func=cmd_ask)
 

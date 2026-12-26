@@ -97,7 +97,8 @@ Measured on a commodity AVX2 laptop (**13th Gen Intel Core i5-13420H**, 8 cores 
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | PyTorch Raw-Text RAG | CPU BF16 (re-prefill) | 12 | 172.75 s | 0.03× | Exact `'Sendai'` |
 | **`llama.cpp` (`b13717`)** | `Q4_K_M` (`ggml-cpu-alderlake`) | 12 | **5.03 s** | 1.00× | `llama-bench` `pp1181 = 235.01 ± 7.26 tok/s` (`pp830 = 248.93 tok/s` @ 8t = `3.33 s`) |
-| **`zLLM v0.1` C2 Page** | `INT4-KV + zstd` (`5.12 MiB`) + PyTorch BF16 query | 12 | **1.75 s** | **2.88×** | **`70.7 ms`** page load+deq + `1,674.7 ms` PyTorch BF16 query; exact `'Sendai'` |
+| **`zLLM` C2 Page (PyTorch)** | `INT4-KV + zstd` (`5.12 MiB`) + PyTorch BF16 query | 12 | **1.75 s** | **2.88×** | **`70.7 ms`** page load+deq + `1,674.7 ms` PyTorch BF16 query; exact `'Sendai'` |
+| **`zLLM v0.2.1` + `llama.cpp`** | `zstd` 64 KiB KV-slot page (`11.62 MiB`, `q8_0/q4_0`) + `llama-server` | 12 | **0.273 s** (`273.3 ms`) | **18.40×** | `0.23 ms` route + `38.3 ms` page/zstd + `38.4 ms` slot restore + `196.6 ms` query (22 tok); `26.5 tok/s` decode; exact `'Sendai'` |
 
 > **Why `v0.2` targets `llama.cpp` / `ggml` integration:** Even while paying `1.67 s` of unoptimized PyTorch BF16 for the 22 query tokens, `zLLM` C2 is already **2.88× faster** than `llama.cpp` `Q4_K_M` re-prefilling (`5.03 s`) because loading + dequantizing the 1,159-token KV page takes only **`70.7 ms`**.
 
