@@ -72,3 +72,27 @@
 | **Option 1b (`INT8 W8A16`, `M = 512`)** | **98.50%** | 95.90% | 0.0927 / 0.4250 | 56.37 | **87.92%** | 4.82 | **6.86×** |
 | **Option 2 (`Exact BF16`, `M = 256`)** | **98.00%** | 93.50% | 0.1929 / 0.9758 | 56.34 | **87.93%** | 4.52 | **7.32×** |
 | **Option 2 (`Exact BF16`, `M = 512`)** | **99.00%** | **96.90%** | 0.0926 / 0.4247 | 68.92 | **85.23%** | 5.40 | **6.13×** |
+
+---
+
+## 4. Head-to-Head Laptop Reference: `zLLM v0.1` vs. `llama.cpp` (`Q4_K_M`, `b13717`)
+
+Measured on a commodity AVX2 laptop (**13th Gen Intel Core i5-13420H**, 8 cores / 12 threads, AVX2 + VNNI, no AVX-512, Windows `x86_64`) using `Qwen/Qwen2.5-1.5B-Instruct` (`Q4_K_M` GGUF via official `llama.cpp b13717` `ggml-cpu-alderlake.dll` vs. `zLLM v0.1`):
+
+### RAG Prefill TTFT (`1,181` total tokens = `1,159` doc + `22` query tokens)
+
+| Engine / Mode | Backend & Precision | Threads | TTFT (s) | Speedup vs. `llama.cpp` `Q4_K_M` | Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| PyTorch Raw-Text RAG | CPU BF16 (re-prefill) | 12 | 172.75 s | 0.03× | Exact `'Sendai'` |
+| **`llama.cpp` (`b13717`)** | `Q4_K_M` (`ggml-cpu-alderlake`) | 12 | **5.03 s** | 1.00× | `llama-bench` `pp1181 = 235.01 ± 7.26 tok/s` (`pp830 = 248.93 tok/s` @ 8t = `3.33 s`) |
+| **`zLLM v0.1` C2 Page** | `INT4-KV + zstd` (`5.12 MiB`) + PyTorch BF16 query | 12 | **1.75 s** | **2.88×** | **`70.7 ms`** page load+deq + `1,674.7 ms` PyTorch BF16 query; exact `'Sendai'` |
+
+> **Why `v0.2` targets `llama.cpp` / `ggml` integration:** Even while paying `1.67 s` of unoptimized PyTorch BF16 for the 22 query tokens, `zLLM` C2 is already **2.88× faster** than `llama.cpp` `Q4_K_M` re-prefilling (`5.03 s`) because loading + dequantizing the 1,159-token KV page takes only **`70.7 ms`**.
+
+### Decode / FFN Reference on Intel Core i5-13420H (`AVX2`, 12 threads)
+
+| Benchmark | Measured Latency / Throughput | Notes |
+| :--- | ---: | :--- |
+| `llama.cpp` (`b13717`, `Q4_K_M`, `tg32`) | **39.49 ± 2.60 tok/s** | Full end-to-end 1.5B decode (`ggml-cpu-alderlake`, 12t) |
+| `zLLM` AVX2 `VPSHUFB` Dense (0% sparse) | `0.304 ms` (`34.05` est. FFN tok/s) | 1.22× vs. INT8 baseline (`0.370 ms`) |
+| `zLLM` AVX2 `VPSHUFB` Sparse Local Top-K | **`0.113 ms`** (`91.61` est. FFN tok/s) | **3.27×** vs. INT8 (`0.370 ms`), **22.95×** vs. FP32 (`2.593 ms`); micro-benchmark pending QAT |
