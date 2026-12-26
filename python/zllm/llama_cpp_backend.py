@@ -229,69 +229,174 @@ def index_docs_llama_cpp(
     threads: int = 0,
     ctk: str = "q8_0",
     ctv: str = "q4_0",
+    max_cache_gb: float = 0.0,
 ) -> Dict[str, Any]:
-    """Index documents into 64 KiB-aligned zstd-compressed llama.cpp KV-slot pages."""
+    """Index documents into 64 KiB-aligned zstd-compressed llama.cpp KV-slot pages with sha256 reuse & LRU cap."""
+    import hashlib
+
     out_dir.mkdir(parents=True, exist_ok=True)
+    gguf_resolved = str(Path(gguf_path).resolve())
+    model_key = f"{gguf_resolved}|{ctk}|{ctv}"
     page_file = out_dir / "pages_llama.kvpage"
+    tmp_page_file = out_dir / "pages_llama.kvpage.tmp"
     zstd = NativeZstd(level=3)
+
+    prev_manifest_path = out_dir / "index.json"
+    prev_docs: Dict[str, Dict[str, Any]] = {}
+    prev_page_file: Path | None = None
+    if prev_manifest_path.exists():
+        try:
+            pm = json.loads(prev_manifest_path.read_text(encoding="utf-8"))
+            if (
+                pm.get("backend") == "llama-cpp"
+                and pm.get("gguf") == gguf_resolved
+                and pm.get("ctk") == ctk
+                and pm.get("ctv") == ctv
+            ):
+                prev_docs = pm.get("docs", {})
+                cand = out_dir / pm.get("page_file", "pages_llama.kvpage")
+                if cand.exists():
+                    prev_page_file = cand
+        except Exception:
+            prev_docs = {}
+
+    doc_hashes = {
+        doc_id: hashlib.sha256(f"{model_key}\x00{text}".encode("utf-8")).hexdigest()
+        for doc_id, text in docs
+    }
+    need_compute = [
+        (doc_id, text)
+        for doc_id, text in docs
+        if not (
+            prev_page_file is not None
+            and doc_id in prev_docs
+            and prev_docs[doc_id].get("sha256") == doc_hashes[doc_id]
+        )
+    ]
+
     doc_meta: Dict[str, Dict[str, Any]] = {}
     total_raw_mib = 0.0
     total_zllm_mib = 0.0
+    now_ts = time.time()
 
-    with tempfile.TemporaryDirectory() as slot_tmp:
-        with ManagedLlamaServer(
-            gguf_path=gguf_path,
-            slot_save_dir=slot_tmp,
-            llama_server_bin=llama_server_bin,
-            threads=threads,
-            ctk=ctk,
-            ctv=ctv,
-        ) as srv, ODirectPageWriter(page_file) as writer:
-            for idx, (doc_id, text) in enumerate(docs, start=1):
-                pref_str = format_prefix_fn(text)
-                slot_name = f"doc_{idx}.slot"
-                t0 = time.perf_counter()
-                res = srv.prefill_and_save_slot(pref_str, slot_name)
-                slot_path = Path(slot_tmp) / slot_name
-                raw_slot = slot_path.read_bytes()
-                slot_path.unlink(missing_ok=True)
-
-                aligned_page, raw_len = pack_llama_slot_page(raw_slot, zstd=zstd)
-                off, alen = writer.write_page(doc_id, aligned_page, raw_len=raw_len)
-                dt = time.perf_counter() - t0
-
-                raw_mib = len(raw_slot) / (1024.0 * 1024.0)
-                zllm_mib = alen / (1024.0 * 1024.0)
-                total_raw_mib += raw_mib
-                total_zllm_mib += zllm_mib
-                n_tok = int(res["save"].get("n_saved", 0))
-                doc_meta[doc_id] = {
-                    "offset": off,
-                    "aligned_len": alen,
-                    "raw_len": raw_len,
-                    "tokens": n_tok,
-                    "raw_slot_mib": round(raw_mib, 3),
-                    "zllm_page_mib": round(zllm_mib, 3),
-                    "prefix": pref_str,
-                }
-                print(
-                    f"  [{idx}/{len(docs)}] {doc_id}: {n_tok} tokens | "
-                    f"slot {raw_mib:.2f} -> {zllm_mib:.2f} MiB ({raw_mib / max(zllm_mib, 1e-6):.2f}x) in {dt:.2f}s"
+    prev_reader = ODirectPageReader(prev_page_file) if prev_page_file is not None else None
+    try:
+        with tempfile.TemporaryDirectory() as slot_tmp:
+            srv = (
+                ManagedLlamaServer(
+                    gguf_path=gguf_resolved,
+                    slot_save_dir=slot_tmp,
+                    llama_server_bin=llama_server_bin,
+                    threads=threads,
+                    ctk=ctk,
+                    ctv=ctv,
                 )
+                if need_compute
+                else None
+            )
+            if srv is not None:
+                srv.start()
+            try:
+                with ODirectPageWriter(tmp_page_file) as writer:
+                    for idx, (doc_id, text) in enumerate(docs, start=1):
+                        d_hash = doc_hashes[doc_id]
+                        if (
+                            prev_reader is not None
+                            and doc_id in prev_docs
+                            and prev_docs[doc_id].get("sha256") == d_hash
+                        ):
+                            pm_entry = prev_docs[doc_id]
+                            cached_bytes = prev_reader.pread_aligned(pm_entry["offset"], pm_entry["aligned_len"])
+                            off, alen = writer.write_page(doc_id, cached_bytes, raw_len=pm_entry["raw_len"])
+                            zllm_mib = alen / (1024.0 * 1024.0)
+                            total_zllm_mib += zllm_mib
+                            doc_meta[doc_id] = {**pm_entry, "offset": off, "aligned_len": alen, "sha256": d_hash}
+                            print(f"  [{idx}/{len(docs)}] {doc_id}: CACHE HIT (sha256 match, {zllm_mib:.2f} MiB)")
+                            continue
+
+                        assert srv is not None
+                        pref_str = format_prefix_fn(text)
+                        slot_name = f"doc_{idx}.slot"
+                        t0 = time.perf_counter()
+                        res = srv.prefill_and_save_slot(pref_str, slot_name)
+                        slot_path = Path(slot_tmp) / slot_name
+                        raw_slot = slot_path.read_bytes()
+                        slot_path.unlink(missing_ok=True)
+
+                        aligned_page, raw_len = pack_llama_slot_page(raw_slot, zstd=zstd)
+                        off, alen = writer.write_page(doc_id, aligned_page, raw_len=raw_len)
+                        dt = time.perf_counter() - t0
+
+                        raw_mib = len(raw_slot) / (1024.0 * 1024.0)
+                        zllm_mib = alen / (1024.0 * 1024.0)
+                        total_raw_mib += raw_mib
+                        total_zllm_mib += zllm_mib
+                        n_tok = int(res["save"].get("n_saved", 0))
+                        doc_meta[doc_id] = {
+                            "offset": off,
+                            "aligned_len": alen,
+                            "raw_len": raw_len,
+                            "tokens": n_tok,
+                            "raw_slot_mib": round(raw_mib, 3),
+                            "zllm_page_mib": round(zllm_mib, 3),
+                            "prefix": pref_str,
+                            "sha256": d_hash,
+                            "last_used": now_ts + idx * 1e-3,
+                        }
+                        print(
+                            f"  [{idx}/{len(docs)}] {doc_id}: {n_tok} tokens | "
+                            f"slot {raw_mib:.2f} -> {zllm_mib:.2f} MiB ({raw_mib / max(zllm_mib, 1e-6):.2f}x) in {dt:.2f}s"
+                        )
+            finally:
+                if srv is not None:
+                    srv.stop()
+    finally:
+        if prev_reader is not None:
+            prev_reader.close()
+
+    if max_cache_gb > 0:
+        limit_bytes = int(max_cache_gb * (1024 ** 3))
+        total_b = sum(int(m["aligned_len"]) for m in doc_meta.values())
+        if total_b > limit_bytes:
+            ordered = sorted(doc_meta.items(), key=lambda kv: float(kv[1].get("last_used", 0.0)))
+            evict_set = set()
+            for d_id, m in ordered:
+                if total_b <= limit_bytes:
+                    break
+                evict_set.add(d_id)
+                total_b -= int(m["aligned_len"])
+            compact_file = out_dir / "pages_llama.kvpage.compact"
+            with ODirectPageReader(tmp_page_file) as r_tmp, ODirectPageWriter(compact_file) as w_cmp:
+                kept_meta: Dict[str, Dict[str, Any]] = {}
+                for d_id, m in doc_meta.items():
+                    if d_id in evict_set:
+                        continue
+                    b = r_tmp.pread_aligned(m["offset"], m["aligned_len"])
+                    off, alen = w_cmp.write_page(d_id, b, raw_len=m["raw_len"])
+                    kept_meta[d_id] = {**m, "offset": off, "aligned_len": alen}
+            tmp_page_file.unlink(missing_ok=True)
+            compact_file.replace(page_file)
+            doc_meta = kept_meta
+            print(f"[zllm] LRU cap ({max_cache_gb} GiB): evicted {len(evict_set)} doc(s).")
+        else:
+            tmp_page_file.replace(page_file)
+    else:
+        tmp_page_file.replace(page_file)
 
     manifest = {
-        "version": "0.2.1",
+        "version": "0.2.2",
         "backend": "llama-cpp",
-        "gguf": str(Path(gguf_path).resolve()),
+        "gguf": gguf_resolved,
         "ctk": ctk,
         "ctv": ctv,
+        "max_cache_gb": max_cache_gb,
         "page_file": page_file.name,
         "docs": doc_meta,
         "tfidf": tfidf_index,
     }
     (out_dir / "index.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(
-        f"[zllm] Indexed {len(docs)} doc(s) with llama.cpp backend into {out_dir} "
-        f"(zstd pages: {total_zllm_mib:.2f} MiB vs {total_raw_mib:.2f} MiB raw slots)."
+        f"[zllm] Indexed {len(doc_meta)} doc(s) with llama.cpp backend into {out_dir} "
+        f"(zstd pages: {sum(m['zllm_page_mib'] for m in doc_meta.values()):.2f} MiB)."
     )
     return manifest

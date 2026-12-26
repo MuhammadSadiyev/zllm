@@ -8,6 +8,7 @@ C2 (INT4-KV + zstd) KV-cache pages read via Linux O_DIRECT (with safe fallback).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -37,6 +38,39 @@ _WORD_RE = re.compile(r"[a-z0-9_]+")
 def tokenize_terms(text: str) -> List[str]:
     """Simple zero-dependency lowercase alphanumeric tokenizer for TF-IDF routing."""
     return _WORD_RE.findall(text.lower())
+
+
+def compute_doc_sha256(model_key: str, text: str) -> str:
+    """Deterministic cache key tying a KV page to (model_key, document_text)."""
+    h = hashlib.sha256()
+    h.update(model_key.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(text.encode("utf-8"))
+    return h.hexdigest()
+
+
+def select_lru_evictions(
+    doc_meta: Dict[str, Dict[str, Any]],
+    max_cache_gb: float,
+) -> List[str]:
+    """
+    Return doc_ids to evict (oldest `last_used` first) so total aligned page bytes
+    stay within `max_cache_gb` (0 or negative disables eviction).
+    """
+    if max_cache_gb <= 0:
+        return []
+    limit_bytes = int(max_cache_gb * (1024 ** 3))
+    total = sum(int(m.get("aligned_len", 0)) for m in doc_meta.values())
+    if total <= limit_bytes:
+        return []
+    ordered = sorted(doc_meta.items(), key=lambda kv: float(kv[1].get("last_used", 0.0)))
+    evict: List[str] = []
+    for doc_id, meta in ordered:
+        if total <= limit_bytes:
+            break
+        evict.append(doc_id)
+        total -= int(meta.get("aligned_len", 0))
+    return evict
 
 
 def build_tfidf_index(docs: List[Tuple[str, str]]) -> Dict[str, Any]:
@@ -146,63 +180,151 @@ def cmd_index(args: argparse.Namespace) -> int:
             threads=args.threads,
             ctk=args.ctk,
             ctv=args.ctv,
+            max_cache_gb=args.max_cache_gb,
         )
         return 0
 
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    print(f"[zllm] Found {len(docs)} document(s). Loading {args.model} (BF16, CPU)...")
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16)
-    model.eval()
-    zstd = NativeZstd(level=3)
+    # Load previous index for sha256 incremental reuse (if present and same model)
+    prev_manifest_path = out_dir / "index.json"
+    prev_docs: Dict[str, Dict[str, Any]] = {}
+    prev_page_file: Path | None = None
+    if prev_manifest_path.exists():
+        try:
+            pm = json.loads(prev_manifest_path.read_text(encoding="utf-8"))
+            if pm.get("backend", "pytorch") == "pytorch" and pm.get("model") == args.model:
+                prev_docs = pm.get("docs", {})
+                cand = out_dir / pm.get("page_file", "pages_c2.kvpage")
+                if cand.exists():
+                    prev_page_file = cand
+        except Exception:
+            prev_docs = {}
 
+    now_ts = time.time()
+    doc_hashes = {doc_id: compute_doc_sha256(args.model, text) for doc_id, text in docs}
+    need_compute = [
+        (doc_id, text)
+        for doc_id, text in docs
+        if not (
+            prev_page_file is not None
+            and doc_id in prev_docs
+            and prev_docs[doc_id].get("sha256") == doc_hashes[doc_id]
+        )
+    ]
+
+    tokenizer = None
+    model = None
+    if need_compute:
+        print(
+            f"[zllm] Found {len(docs)} document(s) "
+            f"({len(docs) - len(need_compute)} cached, {len(need_compute)} to compute). "
+            f"Loading {args.model} (BF16, CPU)..."
+        )
+        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16)
+        model.eval()
+    else:
+        print(f"[zllm] All {len(docs)} document(s) unchanged (sha256 cache hit). Skipping model load.")
+
+    zstd = NativeZstd(level=3)
     page_file = out_dir / "pages_c2.kvpage"
+    tmp_page_file = out_dir / "pages_c2.kvpage.tmp"
     doc_meta: Dict[str, Dict[str, Any]] = {}
     total_bf16_mib = 0.0
     total_c2_mib = 0.0
 
-    with ODirectPageWriter(page_file) as writer, torch.no_grad():
-        for idx, (doc_id, text) in enumerate(docs, start=1):
-            pref_str = _format_prefix(text)
-            pref_ids = tokenizer(pref_str, return_tensors="pt")["input_ids"]
-            n_tokens = int(pref_ids.shape[1])
+    prev_reader = ODirectPageReader(prev_page_file) if prev_page_file is not None else None
+    try:
+        with ODirectPageWriter(tmp_page_file) as writer, torch.no_grad():
+            for idx, (doc_id, text) in enumerate(docs, start=1):
+                d_hash = doc_hashes[doc_id]
+                if (
+                    prev_reader is not None
+                    and doc_id in prev_docs
+                    and prev_docs[doc_id].get("sha256") == d_hash
+                ):
+                    pm_entry = prev_docs[doc_id]
+                    cached_bytes = prev_reader.pread_aligned(pm_entry["offset"], pm_entry["aligned_len"])
+                    off, alen = writer.write_page(doc_id, cached_bytes, raw_len=pm_entry["raw_len"])
+                    c2_mib = alen / (1024.0 * 1024.0)
+                    total_c2_mib += c2_mib
+                    doc_meta[doc_id] = {
+                        **pm_entry,
+                        "offset": off,
+                        "aligned_len": alen,
+                        "sha256": d_hash,
+                    }
+                    print(f"  [{idx}/{len(docs)}] {doc_id}: CACHE HIT (sha256 match, {c2_mib:.2f} MiB)")
+                    continue
 
-            t0 = time.perf_counter()
-            out = model(input_ids=pref_ids, use_cache=True)
-            K, V = extract_kv_tensors(out.past_key_values)
-            c2_page, raw_len = encode_kv_c2(K, V, zstd=zstd)
-            off, alen = writer.write_page(doc_id, c2_page, raw_len=raw_len)
-            dt = time.perf_counter() - t0
+                assert tokenizer is not None and model is not None
+                pref_str = _format_prefix(text)
+                pref_ids = tokenizer(pref_str, return_tensors="pt")["input_ids"]
+                n_tokens = int(pref_ids.shape[1])
 
-            bf16_mib = (K.numel() * 2 + V.numel() * 2) / (1024.0 * 1024.0)
-            c2_mib = alen / (1024.0 * 1024.0)
-            total_bf16_mib += bf16_mib
-            total_c2_mib += c2_mib
-            doc_meta[doc_id] = {
-                "offset": off,
-                "aligned_len": alen,
-                "raw_len": raw_len,
-                "tokens": n_tokens,
-                "c2_mib": round(c2_mib, 3),
-            }
-            print(
-                f"  [{idx}/{len(docs)}] {doc_id}: {n_tokens} tokens | "
-                f"{bf16_mib:.2f} -> {c2_mib:.2f} MiB ({bf16_mib / max(c2_mib, 1e-6):.2f}x) in {dt:.1f}s"
-            )
+                t0 = time.perf_counter()
+                out = model(input_ids=pref_ids, use_cache=True)
+                K, V = extract_kv_tensors(out.past_key_values)
+                c2_page, raw_len = encode_kv_c2(K, V, zstd=zstd)
+                off, alen = writer.write_page(doc_id, c2_page, raw_len=raw_len)
+                dt = time.perf_counter() - t0
+
+                bf16_mib = (K.numel() * 2 + V.numel() * 2) / (1024.0 * 1024.0)
+                c2_mib = alen / (1024.0 * 1024.0)
+                total_bf16_mib += bf16_mib
+                total_c2_mib += c2_mib
+                doc_meta[doc_id] = {
+                    "offset": off,
+                    "aligned_len": alen,
+                    "raw_len": raw_len,
+                    "tokens": n_tokens,
+                    "c2_mib": round(c2_mib, 3),
+                    "sha256": d_hash,
+                    "last_used": now_ts + idx * 1e-3,
+                }
+                print(
+                    f"  [{idx}/{len(docs)}] {doc_id}: {n_tokens} tokens | "
+                    f"{bf16_mib:.2f} -> {c2_mib:.2f} MiB ({bf16_mib / max(c2_mib, 1e-6):.2f}x) in {dt:.1f}s"
+                )
+    finally:
+        if prev_reader is not None:
+            prev_reader.close()
+
+    evicted = select_lru_evictions(doc_meta, args.max_cache_gb)
+    if evicted:
+        evict_set = set(evicted)
+        compact_file = out_dir / "pages_c2.kvpage.compact"
+        with ODirectPageReader(tmp_page_file) as r_tmp, ODirectPageWriter(compact_file) as w_cmp:
+            kept_meta: Dict[str, Dict[str, Any]] = {}
+            for doc_id, meta in doc_meta.items():
+                if doc_id in evict_set:
+                    continue
+                b = r_tmp.pread_aligned(meta["offset"], meta["aligned_len"])
+                off, alen = w_cmp.write_page(doc_id, b, raw_len=meta["raw_len"])
+                kept_meta[doc_id] = {**meta, "offset": off, "aligned_len": alen}
+        tmp_page_file.unlink(missing_ok=True)
+        compact_file.replace(page_file)
+        doc_meta = kept_meta
+        docs = [(d, t) for d, t in docs if d not in evict_set]
+        print(f"[zllm] LRU cap ({args.max_cache_gb} GiB): evicted {len(evicted)} doc(s).")
+    else:
+        tmp_page_file.replace(page_file)
 
     manifest = {
-        "version": "0.2.0",
+        "version": "0.2.2",
+        "backend": "pytorch",
         "model": args.model,
         "page_file": page_file.name,
+        "max_cache_gb": args.max_cache_gb,
         "docs": doc_meta,
         "tfidf": build_tfidf_index(docs),
     }
     (out_dir / "index.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(
-        f"[zllm] Indexed {len(docs)} doc(s) into {out_dir} "
-        f"(total C2: {total_c2_mib:.2f} MiB vs {total_bf16_mib:.2f} MiB BF16)."
+        f"[zllm] Indexed {len(doc_meta)} doc(s) into {out_dir} "
+        f"(total C2: {sum(m['c2_mib'] for m in doc_meta.values()):.2f} MiB)."
     )
     return 0
 
@@ -267,6 +389,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
     t_r0 = time.perf_counter()
     doc_id, score = route_top_doc(args.question, manifest["tfidf"])
     route_ms = (time.perf_counter() - t_r0) * 1000.0
+
+    # Update LRU timestamp on hit so active docs stay pinned under --max-cache-gb
+    if doc_id in manifest.get("docs", {}):
+        manifest["docs"][doc_id]["last_used"] = time.time()
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     if manifest.get("backend") == "llama-cpp":
         return _ask_llama_cpp(manifest, page_file, doc_id, score, route_ms, args)
@@ -354,6 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--ctk", default="q8_0", help="KV cache Key type for llama-server (e.g. q8_0, f16)")
     p_idx.add_argument("--ctv", default="q4_0", help="KV cache Value type for llama-server (e.g. q4_0, q8_0, f16)")
     p_idx.add_argument("--max-chars", type=int, default=4000, help="Max characters per document (0 = unlimited)")
+    p_idx.add_argument("--max-cache-gb", type=float, default=0.0, help="Max KV-page cache size in GiB via LRU eviction (0 = unlimited)")
     p_idx.set_defaults(func=cmd_index)
 
     p_ask = sub.add_parser("ask", help="Query a precomputed zLLM KV-page index")

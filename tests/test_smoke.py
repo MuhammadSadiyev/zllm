@@ -19,7 +19,12 @@ from zllm.kv_codec import (  # noqa: E402
     encode_kv_c1,
     encode_kv_c2,
 )
-from zllm.cli import build_tfidf_index, route_top_doc  # noqa: E402
+from zllm.cli import (  # noqa: E402
+    build_tfidf_index,
+    compute_doc_sha256,
+    route_top_doc,
+    select_lru_evictions,
+)
 from zllm.llama_cpp_backend import pack_llama_slot_page, unpack_llama_slot_page  # noqa: E402
 from zllm.lm_head import (  # noqa: E402
     build_pinned_hot_tokens,
@@ -143,3 +148,20 @@ def test_llama_slot_page_roundtrip() -> None:
     assert raw_len <= len(page)
     recovered = unpack_llama_slot_page(page, zstd=zstd)
     assert recovered == raw
+
+
+def test_sha256_invalidation_and_lru_eviction() -> None:
+    h1 = compute_doc_sha256("Qwen/Qwen2.5-1.5B-Instruct", "Price is $100.")
+    h2 = compute_doc_sha256("Qwen/Qwen2.5-1.5B-Instruct", "Price is $150.")
+    h3 = compute_doc_sha256("Qwen/Qwen2.5-3B-Instruct", "Price is $100.")
+    assert h1 != h2 and h1 != h3
+
+    one_gib = 1024 ** 3
+    meta = {
+        "old.txt": {"aligned_len": one_gib, "last_used": 100.0},
+        "mid.txt": {"aligned_len": one_gib, "last_used": 200.0},
+        "hot.txt": {"aligned_len": one_gib, "last_used": 300.0},
+    }
+    evicted = select_lru_evictions(meta, max_cache_gb=2.0)
+    assert evicted == ["old.txt"]
+    assert select_lru_evictions(meta, max_cache_gb=0.0) == []
