@@ -382,17 +382,7 @@ def main() -> None:
             res_json.write_text(json.dumps(results, indent=2))
 
             if step % 1000 == 0 or step == TOTAL_STEPS:
-                # Save resumable FFN checkpoint so compute is never lost
-                bp_state = {}
-                for name, mod in student.named_modules():
-                    if isinstance(mod, BitPlaneLinear):
-                        entry = {"weight": mod.weight.detach().cpu().half()}
-                        if mod.scale is not None:
-                            entry["scale"] = mod.scale.detach().cpu().half()
-                        bp_state[name] = entry
-                ckpt_path = OUT_DIR / f"qat_ckpt_{MODEL_SLUG}.pt"
-                torch.save({"step": step, "bp_state": bp_state, "optimizer": optimizer.state_dict()}, ckpt_path)
-
+                # Export compact .zllm FIRST (fast flush to Google Drive) before large optimizer .pt
                 zllm_out = OUT_DIR / f"{MODEL_SLUG}-qat-dense3-s{step}.zllm"
                 exp_info = export_qat_model_to_zllm(student, tokenizer, zllm_out)
                 results["exported_zllm"] = {
@@ -402,6 +392,17 @@ def main() -> None:
                     "n_tensors": exp_info["n_tensors"],
                 }
                 res_json.write_text(json.dumps(results, indent=2))
+
+                # Save compact resumable FFN weights (FP16 only, ~2-4 GB instead of 22 GB with AdamW states)
+                bp_state = {}
+                for name, mod in student.named_modules():
+                    if isinstance(mod, BitPlaneLinear):
+                        entry = {"weight": mod.weight.detach().cpu().half()}
+                        if mod.scale is not None:
+                            entry["scale"] = mod.scale.detach().cpu().half()
+                        bp_state[name] = entry
+                ckpt_path = OUT_DIR / f"qat_ckpt_{MODEL_SLUG}.pt"
+                torch.save({"step": step, "bp_state": bp_state}, ckpt_path)
                 print(
                     f"  >>> [Export Step {step}] Wrote {zllm_out} ({results['exported_zllm']['file_mib']} MiB) + {ckpt_path}",
                     flush=True,
