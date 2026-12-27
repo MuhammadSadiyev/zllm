@@ -1,4 +1,8 @@
-# zLLM `v0.1` — Complete Benchmark Methodology & Raw Results
+# zLLM — Complete Benchmark Methodology & Raw Results
+
+<p align="center">
+  <img src="assets/benchmarks_v0_1.png" alt="zLLM Verified Hardware Benchmarks" width="100%" />
+</p>
 
 ## Hardware & Software Environment
 
