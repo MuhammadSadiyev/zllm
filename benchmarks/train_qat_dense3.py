@@ -41,7 +41,6 @@ from zllm.zllm_format import ZLLMWriter, build_compact_vocab_blobs
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 
-MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
 DEVICE = torch.device("cuda:0")
 PROPS = torch.cuda.get_device_properties(0)
 VRAM_GIB = PROPS.total_memory / (1024**3)
@@ -55,11 +54,14 @@ LR_MIN = 1.0e-5
 WARMUP_STEPS = 100
 
 _parser = argparse.ArgumentParser(description="zLLM A100 Dense 3-Plane Bit-Plane QAT")
+_parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-1.5B-Instruct", help="HuggingFace model ID (e.g. Qwen/Qwen2.5-3B-Instruct, Qwen/Qwen2.5-7B-Instruct)")
 _parser.add_argument("--steps", type=int, default=3000, help="Total training steps (4096 tok/step)")
 _parser.add_argument("--out-dir", type=str, default="/content", help="Output directory (can be Google Drive path)")
-_parser.add_argument("--resume", type=str, default="", help="Optional path to qat_ckpt.pt to resume from")
+_parser.add_argument("--resume", type=str, default="", help="Optional path to checkpoint .pt to resume from")
 _ARGS, _ = _parser.parse_known_args()
 
+MODEL_ID = _ARGS.model
+MODEL_SLUG = MODEL_ID.split("/")[-1].lower().replace(" ", "-")
 TOTAL_STEPS = _ARGS.steps
 OUT_DIR = Path(_ARGS.out_dir)
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -67,7 +69,7 @@ EVAL_STEPS = {s for s in (500, 1000, 1500, 2000, 2500, TOTAL_STEPS) if s <= TOTA
 EVAL_STEPS.add(TOTAL_STEPS)
 
 print(
-    f"[zLLM-A100-QAT] PyTorch {torch.__version__} | GPU: {PROPS.name} ({VRAM_GIB:.1f} GiB) | "
+    f"[zLLM-A100-QAT] Model: {MODEL_ID} | PyTorch {torch.__version__} | GPU: {PROPS.name} ({VRAM_GIB:.1f} GiB) | "
     f"AMP: {AMP_DTYPE} | Steps: {TOTAL_STEPS} ({TOTAL_STEPS * MICRO_BS * GRAD_ACCUM * SEQ_LEN / 1e6:.2f}M tok) | Out: {OUT_DIR}",
     flush=True,
 )
@@ -281,12 +283,13 @@ def main() -> None:
                 mod.scale.requires_grad_(True)
                 trainable.append(mod.scale)
 
-    # Enable gradient checkpointing on <=50 GiB cards; use Adafactor on 24 GiB L4 to stay safely under VRAM ceiling
-    if VRAM_GIB < 50.0:
+    # Enable gradient checkpointing on <=50 GiB cards OR >=5B models; use Adafactor if VRAM is tight
+    n_train_params = sum(p.numel() for p in trainable)
+    if VRAM_GIB < 50.0 or n_train_params > 3_500_000_000:
         student.gradient_checkpointing_enable()
-        print(f"[zLLM-QAT] Gradient checkpointing enabled ({VRAM_GIB:.1f} GiB).", flush=True)
+        print(f"[zLLM-QAT] Gradient checkpointing enabled ({VRAM_GIB:.1f} GiB, {n_train_params/1e9:.2f}B trainable).", flush=True)
 
-    if VRAM_GIB >= 35.0:
+    if VRAM_GIB >= 35.0 and n_train_params <= 3_500_000_000:
         optimizer = torch.optim.AdamW(trainable, lr=LR_MAX, weight_decay=0.01, fused=True)
         opt_name = "AdamW-fused"
     else:
@@ -375,7 +378,8 @@ def main() -> None:
                 f"  >>> [Eval Step {step}] WikiText-2 PPL={ppl} | RAG={qa['rag_acc_pct']}% | Math={qa['math_acc_pct']}%",
                 flush=True,
             )
-            (OUT_DIR / "qat_a100_results.json").write_text(json.dumps(results, indent=2))
+            res_json = OUT_DIR / f"qat_results_{MODEL_SLUG}.json"
+            res_json.write_text(json.dumps(results, indent=2))
 
             if step % 1000 == 0 or step == TOTAL_STEPS:
                 # Save resumable FFN checkpoint so compute is never lost
@@ -386,10 +390,10 @@ def main() -> None:
                         if mod.scale is not None:
                             entry["scale"] = mod.scale.detach().cpu().half()
                         bp_state[name] = entry
-                ckpt_path = OUT_DIR / "qat_ckpt_latest.pt"
+                ckpt_path = OUT_DIR / f"qat_ckpt_{MODEL_SLUG}.pt"
                 torch.save({"step": step, "bp_state": bp_state, "optimizer": optimizer.state_dict()}, ckpt_path)
 
-                zllm_out = OUT_DIR / f"qwen2.5-1.5b-qat-dense3-s{step}.zllm"
+                zllm_out = OUT_DIR / f"{MODEL_SLUG}-qat-dense3-s{step}.zllm"
                 exp_info = export_qat_model_to_zllm(student, tokenizer, zllm_out)
                 results["exported_zllm"] = {
                     "step": step,
@@ -397,7 +401,7 @@ def main() -> None:
                     "file_mib": round(exp_info["file_bytes"] / (1024.0 * 1024.0), 2),
                     "n_tensors": exp_info["n_tensors"],
                 }
-                (OUT_DIR / "qat_a100_results.json").write_text(json.dumps(results, indent=2))
+                res_json.write_text(json.dumps(results, indent=2))
                 print(
                     f"  >>> [Export Step {step}] Wrote {zllm_out} ({results['exported_zllm']['file_mib']} MiB) + {ckpt_path}",
                     flush=True,
@@ -409,7 +413,7 @@ def main() -> None:
     c_out = subprocess.check_output(
         [
             "/tmp/zllm/build/zllm-run",
-            str(OUT_DIR / f"qwen2.5-1.5b-qat-dense3-s{TOTAL_STEPS}.zllm"),
+            str(OUT_DIR / f"{MODEL_SLUG}-qat-dense3-s{TOTAL_STEPS}.zllm"),
             "--prompt",
             "What is the capital of France?",
             "--chat",
@@ -423,7 +427,7 @@ def main() -> None:
     print(c_out, flush=True)
     results["native_c_smoke_output"] = c_out
     results["total_time_min"] = round((time.perf_counter() - t0_all) / 60.0, 2)
-    (OUT_DIR / "qat_a100_results.json").write_text(json.dumps(results, indent=2))
+    (OUT_DIR / f"qat_results_{MODEL_SLUG}.json").write_text(json.dumps(results, indent=2))
     print(f"[zLLM-A100-QAT] COMPLETE in {results['total_time_min']} min!", flush=True)
 
 
