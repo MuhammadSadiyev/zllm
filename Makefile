@@ -15,6 +15,7 @@ FFN_LIB     := $(BUILD_DIR)/libzllm_ffn.so
 LM_HEAD_LIB := $(BUILD_DIR)/libzllm_lm_head.so
 FFN_CLI     := $(BUILD_DIR)/bench_ffn_cli
 LM_HEAD_CLI := $(BUILD_DIR)/bench_lm_head_cli
+ZLLM_RUN    := $(BUILD_DIR)/zllm-run
 
 .PHONY: all build test bench clean
 
@@ -36,7 +37,11 @@ $(LM_HEAD_CLI): csrc/lm_head_screen.c csrc/common.h
 	@$(MKDIR_BUILD)
 	$(CC) $(CFLAGS) -DZLLM_BUILD_CLI csrc/lm_head_screen.c -o $@ $(LDFLAGS)
 
-build: $(FFN_LIB) $(LM_HEAD_LIB) $(FFN_CLI) $(LM_HEAD_CLI)
+$(ZLLM_RUN): csrc/zllm_runtime.c csrc/common.h
+	@$(MKDIR_BUILD)
+	$(CC) $(CFLAGS) csrc/zllm_runtime.c -o $@ $(LDFLAGS)
+
+build: $(FFN_LIB) $(LM_HEAD_LIB) $(FFN_CLI) $(LM_HEAD_CLI) $(ZLLM_RUN)
 
 test: build
 	pytest tests/test_smoke.py

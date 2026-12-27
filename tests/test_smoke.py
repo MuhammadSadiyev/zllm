@@ -381,3 +381,59 @@ def test_zllm_v1_binary_format_and_mmap_roundtrip(tmp_path: Path) -> None:
         mv = reader.get_tensor_memoryview("model.layers.0.mlp.gate_proj.plane0")
         assert len(mv) == 16 * 1 * 256
         mv.release()
+
+
+def test_standalone_c_zllm_run_binary(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    from zllm.zllm_format import convert_state_dict_to_zllm
+
+    bin_name = "zllm-run.exe" if os.name == "nt" else "zllm-run"
+    bin_path = REPO_ROOT / "build" / bin_name
+    assert bin_path.exists(), f"Missing compiled binary {bin_path}; run `make build` first."
+
+    torch.manual_seed(29)
+    sd = {
+        "model.embed_tokens.weight": torch.randn((256, 128), dtype=torch.float16) * 0.05,
+        "model.layers.0.input_layernorm.weight": torch.ones((128,), dtype=torch.float32),
+        "model.layers.0.post_attention_layernorm.weight": torch.ones((128,), dtype=torch.float32),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn((128, 128), dtype=torch.float16) * 0.05,
+        "model.layers.0.self_attn.k_proj.weight": torch.randn((64, 128), dtype=torch.float16) * 0.05,
+        "model.layers.0.self_attn.v_proj.weight": torch.randn((64, 128), dtype=torch.float16) * 0.05,
+        "model.layers.0.self_attn.o_proj.weight": torch.randn((128, 128), dtype=torch.float16) * 0.05,
+        "model.layers.0.mlp.gate_proj.weight": torch.randn((256, 128), dtype=torch.float16) * 0.05,
+        "model.layers.0.mlp.up_proj.weight": torch.randn((256, 128), dtype=torch.float16) * 0.05,
+        "model.layers.0.mlp.down_proj.weight": torch.randn((128, 256), dtype=torch.float16) * 0.05,
+        "model.norm.weight": torch.ones((128,), dtype=torch.float32),
+    }
+    model_file = tmp_path / "tiny_run.zllm"
+    convert_state_dict_to_zllm(
+        state_dict=sd,
+        config={
+            "vocab_size": 256,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "tie_word_embeddings": True,
+            "eos_token_id": -1,
+        },
+        out_path=model_file,
+        model_id="tiny-run",
+        attn_dtype="int8",
+    )
+    proc = subprocess.run(
+        [str(bin_path), str(model_file), "--tokens", "1,2,3", "--steps", "6", "--threads", "2"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[zllm-run] Model:" in proc.stdout
+    tok_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("TOKENS:")][0]
+    ids = [int(x) for x in tok_line.replace("TOKENS:", "").strip().split(",")]
+    assert len(ids) == 6
+    assert all(0 <= t < 256 for t in ids)
