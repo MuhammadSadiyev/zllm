@@ -1,6 +1,10 @@
 # zLLM
 
-![zLLM](docs/assets/cover-zllm.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cover-zllm-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/cover-zllm-light.svg" />
+  <img alt="zLLM" src="docs/assets/cover-zllm-dark.svg" />
+</picture>
 
 <div align="center">
 
