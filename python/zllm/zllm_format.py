@@ -142,6 +142,24 @@ def quantize_rowwise_int8(weight: torch.Tensor) -> Tuple[bytes, bytes]:
     return q.numpy().tobytes(), sc.numpy().tobytes()
 
 
+def quantize_group32_int4(weight: torch.Tensor) -> Tuple[bytes, bytes]:
+    """Group-32 symmetric INT4 quantization (`ggml`-style split nibble layout) -> `(uint8_bytes, fp16_scales_bytes)`.
+
+    For each 32-element group: `u = clamp(round(w / scale), -8, 7) + 8` in `[0..15]`,
+    packed into 16 bytes as `byte[i] = u[i] | (u[i + 16] << 4)` for AVX2 `_mm256_maddubs_epi16`.
+    """
+    wf = weight.detach().float().cpu()
+    M, K = int(wf.shape[0]), int(wf.shape[1])
+    if K % 32 != 0:
+        raise ValueError(f"quantize_group32_int4 requires K % 32 == 0, got {K}")
+    wg = wf.view(M, K // 32, 32)
+    scales = wg.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0
+    u = (torch.clamp(torch.round(wg / scales), -8, 7) + 8).to(torch.uint8)
+    packed = (u[:, :, :16] | (u[:, :, 16:] << 4)).contiguous()
+    sc = scales.squeeze(-1).to(torch.float16).contiguous()
+    return packed.numpy().tobytes(), sc.numpy().tobytes()
+
+
 class ZLLMWriter:
     """Writes a 64-byte aligned `.zllm` v1 binary model file."""
 
@@ -175,6 +193,12 @@ class ZLLMWriter:
         M, K = int(weight.shape[0]), int(weight.shape[1])
         self.add_raw_tensor(f"{prefix}.int8", "int8_row", [M, K], q_bytes)
         self.add_raw_tensor(f"{prefix}.scales", "fp16", [M], sc_bytes)
+
+    def add_int4_g32_linear(self, prefix: str, weight: torch.Tensor) -> None:
+        q4_bytes, sc_bytes = quantize_group32_int4(weight)
+        M, K = int(weight.shape[0]), int(weight.shape[1])
+        self.add_raw_tensor(f"{prefix}.int4", "int4_g32", [M, K // 2], q4_bytes)
+        self.add_raw_tensor(f"{prefix}.q4_scales", "fp16", [M, K // 32], sc_bytes)
 
     def add_bitplane_ffn_linear(self, prefix: str, weight: torch.Tensor, group_size: int = 128) -> None:
         """Pack an `[M, K]` FFN matrix into exact `csrc/bitplane_ffn.c` 3-plane binary layout."""

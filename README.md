@@ -69,19 +69,19 @@ Measured on real hardware with `Qwen/Qwen2.5-1.5B-Instruct` (see [`docs/BENCHMAR
 | **Document QA (Intel i5 laptop CPU)** | `llama.cpp` `Q4_K_M`: `5.03 s` | **`0.27 s`** | **18.4x faster** |
 | **Document QA (RTX 4050 6 GB GPU)** | `llama.cpp` CUDA: `7.82 s` | **`0.51 s`** | **15.5x faster** |
 | **Long doc from disk (Tesla T4 GPU)** | `PyTorch` `1.59 s` / `vLLM` cold `8.99 s` / FP16 disk `199 MiB` | **`0.215 s`** (`30 MiB`) | **6.6x smaller**, **7.4x+ faster** |
-| **Standalone C decode (Intel i5 CPU)** | `llama.cpp` `Q4_K_M`: `39.49 tok/s` (`1,065 MiB`) | **`40.96 tok/s`** (`840 MiB`) | **Single C binary** *(experimental)* |
+| **Standalone C decode (Intel i5 CPU)** | `llama.cpp` `Q4_K_M`: `39.49 tok/s` (`1,065 MiB`) | **`49.31 tok/s`** (`775 MiB`) | **+24.9% faster, 290 MiB smaller** *(dense 3-bit)* |
 
-## Standalone C engine (experimental)
+## Standalone C engine
 
-`zLLM` also includes a zero-dependency C11 + OpenMP runtime (`build/zllm-run`, no Python or PyTorch required) and a 64-byte aligned `.zllm` single-file format (`839.7 MiB` for `Qwen2.5-1.5B` with embedded BPE tokenizer and `lm_head` screening):
+`zLLM` includes a zero-dependency C11 + OpenMP runtime (`build/zllm-run`, no Python or PyTorch required) and a 64-byte aligned `.zllm` single-file format (`775.2 MiB` for `Qwen2.5-1.5B` with 3-plane Bit-Plane FFN, group-32 `INT4` Attention, `FP16` KV cache, embedded BPE tokenizer, and `lm_head` Plane-0 screening):
 
 ```bash
 zllm convert Qwen/Qwen2.5-1.5B-Instruct --out qwen2.5-1.5b.zllm
 zllm inspect qwen2.5-1.5b.zllm
-./build/zllm-run qwen2.5-1.5b.zllm --prompt "Hello" --chat --steps 32 --keep-ratio 0.25
+./build/zllm-run qwen2.5-1.5b.zllm --prompt "What is the capital of France?" --chat --steps 48 --threads 8
 ```
 
-> **Note:** `zllm-run` currently demonstrates end-to-end native C throughput (`40.96 tok/s` on i5 CPU). Coherent 3-bit text generation requires QAT-calibrated `.zllm` weights, which are currently in training (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#6-3-plane-bit-plane-ffn-qat-pilot-qwenqwen25-15b-instruct-2-tesla-t4)).
+> **Note:** On an Intel Core i5-13420H laptop CPU, `zllm-run` runs dense 3-bit QAT weights at **`49.31 tok/s`** (`20.26 ms/tok`: `attn 6.31 ms`, `ffn 12.16 ms`, `lm_head 1.79 ms`, `mmap 19.28 ms`) and generates coherent English after 1,000 QAT steps (`PPL 1,550 -> 30.06`, `RAG 66.7%`, `Math 50.0%`). Longer QAT runs to match full FP16 quality are in progress (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#7-a100-1000-step-dense-3-plane-qat--standalone-c-engine-zllm-run-v072)).
 
 ## Documentation
 

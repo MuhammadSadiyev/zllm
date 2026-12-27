@@ -139,7 +139,19 @@ Apples-to-apples comparison on the same **NVIDIA Tesla T4** (`14.56 GiB` VRAM, L
 
 ### `7,292`-Token Breakdown & Hardware Caveat
 - **Disk paging latency (`7,292` tokens):** Raw FP16 `O_DIRECT` read took **`239.1 ms`** (`199.38 MiB`) + `50.1 ms` H2D + `49.8 ms` GPU query = **`339.6 ms`**. `zLLM` C2 took **`16.4 ms`** `O_DIRECT` read (`30.02 MiB`, **14.6× faster disk I/O**) + `109.5 ms` CPU `libzstd` + `29.7 ms` H2D & GPU INT4 dequant + `51.1 ms` GPU query = **`215.0 ms`** (**1.58× faster** than raw FP16 disk paging while using **6.64× less storage**).
-- **`sm_75` Attention Caveat:** On Tesla T4 (`sm_75`), `vLLM 0.36.0` disables FlashAttention-2 (`sm_80+` only) and falls back to `TRITON_ATTN`, making `vLLM` cold prefill slower than PyTorch SDPA (`8.99 s` vs. `1.59 s` at `7.3k`). On Ampere+ GPUs (`L4`/`A100`/`RTX 40xx`), `vLLM` cold prefill will be closer to or faster than PyTorch SDPA, so the conservative cold-prefill speedup reference is **2.69×–7.41×** (vs. PyTorch SDPA) alongside **5.62×–41.81×** vs. `vLLM 0.36.0` on T4.
+- **`sm_75` Attention Caveat:** On Tesla T4 (`sm_75`), `vLLM 0.36.0` disables FlashAttention-2 (`sm_80+` only) and falls back to `TRITON_ATTN`, making `vLLM` cold prefill slower than PyTorch SDPA (`8.99 s` vs. `1.59 s` at `7.3k`). On Ampere+ GPUs (`L4`/`A100`/`RTX 40xx`), `vLLM` cold prefill is faster than PyTorch SDPA (see Section 5b below), so the conservative T4 cold-prefill speedup reference is **2.69×–7.41×** (vs. PyTorch SDPA) alongside **5.62×–41.81×** vs. `vLLM 0.36.0` on T4.
+
+### 5b. `vLLM 0.36.0` (FlashAttention-2) vs. `zLLM` C2 on `NVIDIA A100-SXM4-40GB` (`O_DIRECT`)
+
+Same reproducible script (`benchmarks/bench_vllm_vs_zllm.py`, `Qwen/Qwen2.5-1.5B-Instruct` FP16, `O_DIRECT = true`, `5/5` exact match across all modes) on an **NVIDIA A100-SXM4-40GB** (`sm_80`, FlashAttention-2 enabled, `1,091,584`-token GPU KV cache):
+
+| Avg Prefix Tokens | `vLLM 0.36` Cold (FA2) | `PyTorch` SDPA Cold | `vLLM` Warm APC | Raw FP16 Disk (`O_DIRECT`) | **`zLLM` C2 Disk + GPU Dequant** | Disk Footprint (FP16 -> zLLM) | Exact Match |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `1,192` | `32.4 ms` | `44.1 ms` | `15.5 ms` | `92.1 ms` | **`77.3 ms`** | `32.59` -> **`6.19 MiB`** (`5.27×`) | `5/5` |
+| `3,704` | `69.2 ms` | `85.1 ms` | `22.6 ms` | `218.9 ms` | **`116.8 ms`** | `101.27` -> **`16.36 MiB`** (`6.19×`) | `5/5` |
+| `7,292` | `142.2 ms` | `176.9 ms` | `33.7 ms` | `266.5 ms` | **`180.9 ms`** | `199.38` -> **`30.05 MiB`** (`6.63×`) | `5/5` |
+
+- **A100 Profiling Takeaway (`7,292` tokens):** `zLLM` C2 is **1.47× faster** than raw FP16 disk paging (`180.9 ms` vs. `266.5 ms`) with **6.63× smaller storage** and **10.9× faster disk I/O** (`16.1 ms` vs. `175.8 ms`). However, **`106.1 ms` (`58.6%`)** of `zLLM` C2 TTFT is single-threaded CPU `zstd` decompression; the remaining `disk_read (16.1 ms) + H2D & GPU INT4 dequant (17.9 ms) + GPU query (42.3 ms)` totals only **`76.3 ms`** (`1.86×` faster than A100 `vLLM` FlashAttention-2 cold prefill `142.2 ms`). Adding an LZ4 / raw packed INT4 mode to eliminate the CPU `zstd` bottleneck is tracked for the next release.
 
 ---
 
@@ -155,4 +167,29 @@ First end-to-end Quantization-Aware Training (QAT) pilot using `python/zllm/qat.
 | **Phase 1 QAT — Dense 3-Plane (`keep=1.0`)** | **250** | **44.36** (**35.7× ↓**) | **66.7% (2/3)** | `9.93 -> 1.94` | Restores fluent English + exact RAG (`"Sendai"`, `"Dr. Kenji Sato"`) in ~1M tokens |
 | **Phase 2 QAT — Sparse Top-25% (`keep=0.25`)** | 350 | 197.79 (**9,664× ↓**) | 0.0% (0/3) | `8.77 -> 3.28` | Restores grammatical prose; needs larger token budget (50M–500M tok) for full factual accuracy |
 
-> **Key Takeaway:** Dense 3-plane Bit-Plane FFN recovers rapidly (`1,583 -> 44.36` PPL and `2/3` exact RAG match after just 250 steps / ~1M tokens, with loss still steeply decreasing). Scaling Dense 3-plane QAT to 700+ steps (and 50M–500M tokens on grant GPUs for 25% tile-sparse) is the direct path to matching FP16/Q4_K_M quality inside our 318 KB `build/zllm-run` engine (`40.96 tok/s` CPU decode on Intel i5-13420H).
+> **Key Takeaway:** Dense 3-plane Bit-Plane FFN recovers rapidly (`1,583 -> 44.36` PPL and `2/3` exact RAG match after just 250 steps / ~1M tokens, with loss still steeply decreasing).
+
+---
+
+## 7. A100 1,000-Step Dense 3-Plane QAT & Standalone C Engine (`zllm-run v0.7.2`)
+
+Scaling `benchmarks/train_qat_dense3.py` to **1,000 steps (`4.10M` tokens, `AdamW-fused`, BF16, `41.37 min` on 1× NVIDIA A100-SXM4-40GB)** and exporting directly to `.zllm` v1:
+
+| Checkpoint | Tokens Seen | WikiText-2 PPL (↓) | RAG Factual QA | Math QA | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **BF16 Teacher** | 0 | **12.343** | 66.7% (2/3) | 100.0% (2/2) | Reference |
+| **0-step PTQ (Dense 3-Plane)** | 0 | 1,550.143 | 0.0% (0/3) | 0.0% (0/2) | Uncalibrated |
+| **Step 300** | 1.23M | 50.709 | 0.0% (0/3) | 0.0% (0/2) | Loss `10.17 -> 3.46` |
+| **Step 600** | 2.46M | 43.523 | 0.0% (0/3) | 0.0% (0/2) | Exported `839.72 MiB` |
+| **Step 1,000** | **4.10M** | **30.057** (**51.6× ↓**) | **66.7% (2/3)** | **50.0% (1/2)** | First 3-bit Math solve (`150km`) + `"Sendai"`, `"Dr. Kenji Sato"` |
+
+### Live End-to-End CPU Decode (`zllm-run.exe v0.7.2` vs. `llama.cpp b13717`, Intel Core i5-13420H)
+
+Repacking Attention projections (`Q/K/V/O`) to group-32 `INT4` (`scripts/repack_attn_int4.py`) with `FP16` active KV cache, true 256-bit AVX2 `VPSHUFB` Fused SwiGLU Bit-Plane FFN, and Plane-0 `lm_head` screening (`--lm-tiles 256 --pin-tokens 4096`):
+
+| Engine (`Qwen2.5-1.5B-Instruct`, CPU) | Model Size | End-to-End Decode | Per-Token Breakdown | Live C Output (`"What is the capital of France?"`) |
+| :--- | ---: | ---: | :--- | :--- |
+| `llama.cpp b13717` (`Q4_K_M`, 12t) | `1,065 MiB` | `39.49 ± 2.60 tok/s` | `ggml-cpu-alderlake` | Coherent FP16-grade |
+| **`zLLM` `zllm-run.exe` (Dense `keep=1.00`, 8t)** | **`775.22 MiB`** | **`49.31 tok/s`** (**+24.9%**) | `attn 6.31 ms` + `ffn 12.16 ms` + `lm_head 1.79 ms` (`20.26 ms/tok`, `mmap 19.28 ms`) | `"The capital of France is Paris. It was founded in..."` (clean `<\|im_end\|>` stop) |
+
+> **Honest Quality Note:** At 1,000 QAT steps (`4.10M` tokens, `PPL 30.06`), the standalone C binary generates coherent, factually grounded answers for simple prompts and RAG extraction (`66.7%`), while complex reasoning/history facts still require longer QAT runs (3,000+ steps / 12M+ tokens) to approach full FP16 quality (`PPL ~15-17`).

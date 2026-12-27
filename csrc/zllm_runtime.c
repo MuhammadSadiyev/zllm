@@ -280,6 +280,8 @@ static void vocab_print_token(const ZllmVocab *v, int tid) {
 /* -------------------------------------------------------------------------- */
 
 typedef struct {
+    const uint8_t  *q4;
+    const uint16_t *q4_scales;
     const int8_t   *q;
     const uint16_t *scales;
     const uint16_t *fp16;
@@ -312,21 +314,29 @@ typedef struct {
 
 static int load_linear_weight(const ZllmMmap *m, const char *prefix, LinearWeight *lw, int required) {
     memset(lw, 0, sizeof(*lw));
-    char k1[192], k2[192], k3[192], kb[192];
-    snprintf(k1, sizeof(k1), "%s.int8", prefix);
-    snprintf(k2, sizeof(k2), "%s.scales", prefix);
-    snprintf(k3, sizeof(k3), "%s.weight", prefix);
-    snprintf(kb, sizeof(kb), "%s.bias", prefix);
+    char k4[192], k4s[192], k1[192], k2[192], k3[192], kb[192];
+    snprintf(k4,  sizeof(k4),  "%s.int4", prefix);
+    snprintf(k4s, sizeof(k4s), "%s.q4_scales", prefix);
+    snprintf(k1,  sizeof(k1),  "%s.int8", prefix);
+    snprintf(k2,  sizeof(k2),  "%s.scales", prefix);
+    snprintf(k3,  sizeof(k3),  "%s.weight", prefix);
+    snprintf(kb,  sizeof(kb),  "%s.bias", prefix);
 
-    lw->q      = (const int8_t *)find_tensor_ptr(m, k1, NULL);
-    lw->scales = (const uint16_t *)find_tensor_ptr(m, k2, NULL);
-    if (!lw->q || !lw->scales) {
-        lw->q = NULL;
-        lw->scales = NULL;
-        lw->fp16 = (const uint16_t *)find_tensor_ptr(m, k3, NULL);
+    lw->q4        = (const uint8_t *)find_tensor_ptr(m, k4, NULL);
+    lw->q4_scales = (const uint16_t *)find_tensor_ptr(m, k4s, NULL);
+    if (!lw->q4 || !lw->q4_scales) {
+        lw->q4 = NULL;
+        lw->q4_scales = NULL;
+        lw->q      = (const int8_t *)find_tensor_ptr(m, k1, NULL);
+        lw->scales = (const uint16_t *)find_tensor_ptr(m, k2, NULL);
+        if (!lw->q || !lw->scales) {
+            lw->q = NULL;
+            lw->scales = NULL;
+            lw->fp16 = (const uint16_t *)find_tensor_ptr(m, k3, NULL);
+        }
     }
     lw->bias = (const uint16_t *)find_tensor_ptr(m, kb, NULL);
-    if (required && !lw->q && !lw->fp16) {
+    if (required && !lw->q4 && !lw->q && !lw->fp16) {
         fprintf(stderr, "zllm-run: missing linear weight %s\n", prefix);
         return -1;
     }
@@ -450,6 +460,7 @@ static void act_precomp_free(ActPrecompDyn *ap) {
 
 static void act_precomp_build(const float *x, int K, ActPrecompDyn *ap) {
     const int n_groups = K / 128;
+    #pragma omp parallel for schedule(static) if(n_groups >= 32)
     for (int g = 0; g < n_groups; g++) {
         const float *xg_f = x + g * 128;
         float amax = 1e-8f;
@@ -485,23 +496,25 @@ static void act_precomp_build(const float *x, int K, ActPrecompDyn *ap) {
         }
 #endif
 #if ZLLM_HAS_AVX2 && !ZLLM_HAS_AVX512_VPOPCNTDQ
-        __m256i *llo = ap->lut_lo + (size_t)g * 32;
-        __m256i *lhi = ap->lut_hi + (size_t)g * 32;
-        for (int c = 0; c < 32; c++) {
-            int16_t a0 = xg[4 * c + 0], a1 = xg[4 * c + 1], a2 = xg[4 * c + 2], a3 = xg[4 * c + 3];
-            uint8_t lo_arr[16], hi_arr[16];
+        __m256i *llo = ap->lut_lo + (size_t)g * 16;
+        __m256i *lhi = ap->lut_hi + (size_t)g * 16;
+        for (int cb = 0; cb < 16; cb++) {
+            uint8_t lo0[16], hi0[16], lo1[16], hi1[16];
+            int c0 = 2 * cb, c1 = 2 * cb + 1;
+            int16_t a0 = xg[4 * c0 + 0], a1 = xg[4 * c0 + 1], a2 = xg[4 * c0 + 2], a3 = xg[4 * c0 + 3];
+            int16_t b0 = xg[4 * c1 + 0], b1 = xg[4 * c1 + 1], b2 = xg[4 * c1 + 2], b3 = xg[4 * c1 + 3];
             for (int mask = 0; mask < 16; mask++) {
-                int16_t val = 0;
-                if (mask & 1) val += a0;
-                if (mask & 2) val += a1;
-                if (mask & 4) val += a2;
-                if (mask & 8) val += a3;
-                uint16_t u = (uint16_t)val;
-                lo_arr[mask] = (uint8_t)(u & 0xFF);
-                hi_arr[mask] = (uint8_t)(u >> 8);
+                int16_t v0 = 0, v1 = 0;
+                if (mask & 1) { v0 += a0; v1 += b0; }
+                if (mask & 2) { v0 += a1; v1 += b1; }
+                if (mask & 4) { v0 += a2; v1 += b2; }
+                if (mask & 8) { v0 += a3; v1 += b3; }
+                uint16_t u0 = (uint16_t)v0, u1 = (uint16_t)v1;
+                lo0[mask] = (uint8_t)(u0 & 0xFF); hi0[mask] = (uint8_t)(u0 >> 8);
+                lo1[mask] = (uint8_t)(u1 & 0xFF); hi1[mask] = (uint8_t)(u1 >> 8);
             }
-            llo[c] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lo_arr));
-            lhi[c] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)hi_arr));
+            llo[cb] = _mm256_set_m128i(_mm_loadu_si128((const __m128i *)lo1), _mm_loadu_si128((const __m128i *)lo0));
+            lhi[cb] = _mm256_set_m128i(_mm_loadu_si128((const __m128i *)hi1), _mm_loadu_si128((const __m128i *)hi0));
         }
 #endif
     }
@@ -544,10 +557,11 @@ static inline void plane_dot_simd(const uint8_t * restrict plane_256B,
         out16[12 + i] = 2 * (int32_t)(t3[2*i] + t3[2*i + 1]) - gsum;
     }
 #elif ZLLM_HAS_AVX2
-    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
-    const __m256i *llo = ap->lut_lo + (size_t)g * 32;
-    const __m256i *lhi = ap->lut_hi + (size_t)g * 32;
-    __m256i acc16 = _mm256_setzero_si256();
+    const __m128i mask_0f = _mm_set1_epi8(0x0F);
+    const __m256i *llo = ap->lut_lo + (size_t)g * 16;
+    const __m256i *lhi = ap->lut_hi + (size_t)g * 16;
+    __m256i acc_lo8 = _mm256_setzero_si256();
+    __m256i acc_hi8 = _mm256_setzero_si256();
 
     __m128i r0  = _mm_loadu_si128((const __m128i *)(plane_256B +   0));
     __m128i r1  = _mm_loadu_si128((const __m128i *)(plane_256B +  16));
@@ -604,20 +618,20 @@ static inline void plane_dot_simd(const uint8_t * restrict plane_256B,
     cols[14] = _mm_unpacklo_epi64(c7, c15);  cols[15] = _mm_unpackhi_epi64(c7, c15);
 
     for (int cb = 0; cb < 16; cb++) {
-        __m256i v = _mm256_broadcastsi128_si256(cols[cb]);
-        __m256i nib_lo = _mm256_and_si256(v, mask_0f);
-        __m256i nib_hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
+        __m128i nib_lo = _mm_and_si128(cols[cb], mask_0f);
+        __m128i nib_hi = _mm_and_si128(_mm_srli_epi16(cols[cb], 4), mask_0f);
+        __m256i idx    = _mm256_set_m128i(nib_hi, nib_lo);
 
-        __m128i l0 = _mm256_castsi256_si128(_mm256_shuffle_epi8(llo[2 * cb], nib_lo));
-        __m128i h0 = _mm256_castsi256_si128(_mm256_shuffle_epi8(lhi[2 * cb], nib_lo));
-        acc16 = _mm256_add_epi16(acc16, _mm256_set_m128i(_mm_unpackhi_epi8(l0, h0), _mm_unpacklo_epi8(l0, h0)));
-
-        __m128i l1 = _mm256_castsi256_si128(_mm256_shuffle_epi8(llo[2 * cb + 1], nib_hi));
-        __m128i h1 = _mm256_castsi256_si128(_mm256_shuffle_epi8(lhi[2 * cb + 1], nib_hi));
-        acc16 = _mm256_add_epi16(acc16, _mm256_set_m128i(_mm_unpackhi_epi8(l1, h1), _mm_unpacklo_epi8(l1, h1)));
+        __m256i lo2 = _mm256_shuffle_epi8(llo[cb], idx);
+        __m256i hi2 = _mm256_shuffle_epi8(lhi[cb], idx);
+        acc_lo8 = _mm256_add_epi16(acc_lo8, _mm256_unpacklo_epi8(lo2, hi2));
+        acc_hi8 = _mm256_add_epi16(acc_hi8, _mm256_unpackhi_epi8(lo2, hi2));
     }
+    __m128i sum_lo8 = _mm_add_epi16(_mm256_castsi256_si128(acc_lo8), _mm256_extracti128_si256(acc_lo8, 1));
+    __m128i sum_hi8 = _mm_add_epi16(_mm256_castsi256_si128(acc_hi8), _mm256_extracti128_si256(acc_hi8, 1));
     int16_t tmp[16];
-    _mm256_storeu_si256((__m256i *)tmp, acc16);
+    _mm_storeu_si128((__m128i *)(tmp + 0), sum_lo8);
+    _mm_storeu_si128((__m128i *)(tmp + 8), sum_hi8);
     for (int i = 0; i < 16; i++) out16[i] = 2 * (int32_t)tmp[i] - gsum;
 #else
     const uint64_t *w64 = (const uint64_t *)plane_256B;
@@ -742,8 +756,71 @@ static void rmsnorm_fp32(float *out, const float *x, const float *w, int n, floa
 }
 
 static void matvec_linear(float *out, const float *x, const LinearWeight *w, int M, int K) {
-    if (w->q) {
-        #pragma omp parallel for schedule(static)
+    if (w->q4 && (K % 32 == 0)) {
+        const int n_groups = K / 32;
+        int8_t  xq_buf[16384];
+        float   xsc_buf[512];
+        int32_t xsum_buf[512];
+        for (int g = 0; g < n_groups; g++) {
+            const float *xg = x + g * 32;
+            float amax = 1e-8f;
+            for (int j = 0; j < 32; j++) {
+                float a = fabsf(xg[j]);
+                if (a > amax) amax = a;
+            }
+            float sc = amax / 127.0f;
+            float inv = 127.0f / amax;
+            xsc_buf[g] = sc;
+            int32_t s = 0;
+            int8_t *dq = xq_buf + g * 32;
+            for (int j = 0; j < 32; j++) {
+                int q = (int)lrintf(xg[j] * inv);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                dq[j] = (int8_t)q;
+                s += q;
+            }
+            xsum_buf[g] = s;
+        }
+        #pragma omp parallel for schedule(guided)
+        for (int r = 0; r < M; r++) {
+            const uint8_t  *row_q4 = w->q4 + (size_t)r * (size_t)(K / 2);
+            const uint16_t *row_sc = w->q4_scales + (size_t)r * (size_t)n_groups;
+            float acc = 0.0f;
+#if ZLLM_HAS_AVX2
+            const __m128i mask_0f = _mm_set1_epi8(0x0F);
+            const __m256i ones16  = _mm256_set1_epi16(1);
+            for (int g = 0; g < n_groups; g++) {
+                __m128i packed = _mm_loadu_si128((const __m128i *)(row_q4 + g * 16));
+                __m128i lo = _mm_and_si128(packed, mask_0f);
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+                __m256i u32 = _mm256_set_m128i(hi, lo);
+                __m256i x32 = _mm256_loadu_si256((const __m256i *)(xq_buf + g * 32));
+                __m256i p16 = _mm256_maddubs_epi16(u32, x32);
+                __m256i p32 = _mm256_madd_epi16(p16, ones16);
+                __m128i s4  = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
+                s4 = _mm_hadd_epi32(s4, s4);
+                s4 = _mm_hadd_epi32(s4, s4);
+                int32_t dot_u = _mm_cvtsi128_si32(s4);
+                acc += (float)(dot_u - 8 * xsum_buf[g]) * (zllm_fp16_to_fp32(row_sc[g]) * xsc_buf[g]);
+            }
+#else
+            for (int g = 0; g < n_groups; g++) {
+                const uint8_t *pg = row_q4 + g * 16;
+                const int8_t  *xg = xq_buf + g * 32;
+                int32_t dot_u = 0;
+                for (int j = 0; j < 16; j++) {
+                    dot_u += (int32_t)(pg[j] & 0x0F) * (int32_t)xg[j];
+                    dot_u += (int32_t)(pg[j] >> 4)   * (int32_t)xg[j + 16];
+                }
+                acc += (float)(dot_u - 8 * xsum_buf[g]) * (zllm_fp16_to_fp32(row_sc[g]) * xsc_buf[g]);
+            }
+#endif
+            if (w->bias) acc += zllm_fp16_to_fp32(w->bias[r]);
+            out[r] = acc;
+        }
+    } else if (w->q) {
+        #pragma omp parallel for schedule(guided)
         for (int r = 0; r < M; r++) {
             const int8_t *row = w->q + (size_t)r * (size_t)K;
             float acc = 0.0f;
@@ -767,7 +844,7 @@ static void matvec_linear(float *out, const float *x, const LinearWeight *w, int
             out[r] = val;
         }
     } else {
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(guided)
         for (int r = 0; r < M; r++) {
             const uint16_t *row = w->fp16 + (size_t)r * (size_t)K;
             float acc = 0.0f;
@@ -835,7 +912,18 @@ static inline float dot_linear_row(const LinearWeight *lw, int row_idx, const fl
     return acc;
 }
 
-static int lm_head_argmax_full(const float *x, const LinearWeight *emb, int V, int D) {
+static inline float apply_rep_penalty(float logit, int token_id, const int *recent, int n_recent, float penalty) {
+    if (penalty <= 1.0f || !recent || n_recent <= 0) return logit;
+    for (int i = 0; i < n_recent; i++) {
+        if (recent[i] == token_id) {
+            return (logit > 0.0f) ? (logit / penalty) : (logit * penalty);
+        }
+    }
+    return logit;
+}
+
+static int lm_head_argmax_full(const float *x, const LinearWeight *emb, int V, int D,
+                               const int *recent, int n_recent, float rep_penalty) {
     float best_val = -1e30f;
     int   best_id  = 0;
     #pragma omp parallel
@@ -844,7 +932,7 @@ static int lm_head_argmax_full(const float *x, const LinearWeight *emb, int V, i
         int   local_id  = 0;
         #pragma omp for schedule(guided) nowait
         for (int v = 0; v < V; v++) {
-            float acc = dot_linear_row(emb, v, x, D);
+            float acc = apply_rep_penalty(dot_linear_row(emb, v, x, D), v, recent, n_recent, rep_penalty);
             if (acc > local_val) { local_val = acc; local_id = v; }
         }
         #pragma omp critical
@@ -861,12 +949,17 @@ static int lm_head_argmax_screened(
     ActPrecompDyn *ap,
     TileScore *ts,
     int m_tiles,
-    int pin_tokens
+    int pin_tokens,
+    const int *stop_ids,
+    int n_stop,
+    const int *recent,
+    int n_recent,
+    float rep_penalty
 ) {
     const int V = mdl->cfg.vocab_size;
     const int D = mdl->cfg.hidden_size;
     if (!mdl->lm_screen_p0 || !mdl->lm_screen_sc || V % 16 != 0 || D % 128 != 0 || m_tiles <= 0) {
-        return lm_head_argmax_full(x, &mdl->lm_head, V, D);
+        return lm_head_argmax_full(x, &mdl->lm_head, V, D, recent, n_recent, rep_penalty);
     }
 
     const int n_tiles  = V / 16;
@@ -895,7 +988,7 @@ static int lm_head_argmax_screened(
     int k_tiles = (m_tiles < n_tiles) ? m_tiles : n_tiles;
     int pin_end = (pin_tokens < V) ? pin_tokens : V;
 
-    /* Stage 2: INT8 W8A16 (or FP16) refinement ONLY on top-M tiles + pinned hot tokens 0..pin_end-1 */
+    /* Stage 2: INT8 W8A16 (or FP16) refinement ONLY on top-M tiles + pinned hot tokens 0..pin_end-1 + stop tokens */
     float best_val = -1e30f;
     int   best_id  = 0;
     #pragma omp parallel
@@ -904,7 +997,7 @@ static int lm_head_argmax_screened(
         int   li = 0;
         #pragma omp for schedule(guided) nowait
         for (int v = 0; v < pin_end; v++) {
-            float acc = dot_linear_row(&mdl->lm_head, v, x, D);
+            float acc = apply_rep_penalty(dot_linear_row(&mdl->lm_head, v, x, D), v, recent, n_recent, rep_penalty);
             if (acc > lv) { lv = acc; li = v; }
         }
         #pragma omp for schedule(guided) nowait
@@ -914,13 +1007,21 @@ static int lm_head_argmax_screened(
             for (int r = 0; r < 16; r++) {
                 int v = row_base + r;
                 if (v < pin_end) continue;
-                float acc = dot_linear_row(&mdl->lm_head, v, x, D);
+                float acc = apply_rep_penalty(dot_linear_row(&mdl->lm_head, v, x, D), v, recent, n_recent, rep_penalty);
                 if (acc > lv) { lv = acc; li = v; }
             }
         }
         #pragma omp critical
         {
             if (lv > best_val) { best_val = lv; best_id = li; }
+        }
+    }
+    /* Always evaluate high-ID special stop tokens (e.g., Qwen <|im_end|>=151645, <|endoftext|>=151643) */
+    for (int i = 0; i < n_stop; i++) {
+        int v = stop_ids[i];
+        if (v >= 0 && v < V) {
+            float acc = dot_linear_row(&mdl->lm_head, v, x, D);
+            if (acc > best_val) { best_val = acc; best_id = v; }
         }
     }
     return best_id;
@@ -935,17 +1036,25 @@ typedef struct {
     float          keep_ratio;
     int            lm_tiles;
     int            pin_tokens;
+    float          rep_penalty;
+    int            stop_ids[8];
+    int            n_stop;
     float         *x, *xb, *xb2;
     float         *q, *k, *v, *att_scores;
     float         *hb, *hb2;
     ActPrecompDyn  ap;
     TileScore     *ts;
-    float         *key_cache;
-    float         *value_cache;
+    double         prof_attn_ms;
+    double         prof_ffn_ms;
+    double         prof_lm_ms;
+    int            prof_tokens;
+    int            do_profile;
+    uint16_t      *key_cache;
+    uint16_t      *value_cache;
 } RunState;
 
 static void run_state_alloc(RunState *s, const ZllmConfig *c, int max_seq,
-                            float keep_ratio, int lm_tiles, int pin_tokens) {
+                            float keep_ratio, int lm_tiles, int pin_tokens, float rep_penalty) {
     int D = c->hidden_size;
     int F = c->intermediate_size;
     int kv_dim = c->num_kv_heads * c->head_dim;
@@ -957,6 +1066,13 @@ static void run_state_alloc(RunState *s, const ZllmConfig *c, int max_seq,
     s->keep_ratio  = keep_ratio;
     s->lm_tiles    = lm_tiles;
     s->pin_tokens  = pin_tokens;
+    s->rep_penalty = rep_penalty;
+    s->n_stop      = 0;
+    s->prof_attn_ms = 0.0;
+    s->prof_ffn_ms  = 0.0;
+    s->prof_lm_ms   = 0.0;
+    s->prof_tokens  = 0;
+    s->do_profile   = 0;
     s->x           = (float *)zllm_aligned_alloc(64, (size_t)D * sizeof(float));
     s->xb          = (float *)zllm_aligned_alloc(64, (size_t)D * sizeof(float));
     s->xb2         = (float *)zllm_aligned_alloc(64, (size_t)D * sizeof(float));
@@ -968,8 +1084,8 @@ static void run_state_alloc(RunState *s, const ZllmConfig *c, int max_seq,
     s->hb2         = (float *)zllm_aligned_alloc(64, (size_t)F * sizeof(float));
     act_precomp_alloc(&s->ap, max_k / 128 + 1);
     s->ts          = (TileScore *)zllm_aligned_alloc(64, (size_t)max_tiles * sizeof(TileScore));
-    s->key_cache   = (float *)zllm_aligned_alloc(64, (size_t)c->num_layers * (size_t)max_seq * (size_t)kv_dim * sizeof(float));
-    s->value_cache = (float *)zllm_aligned_alloc(64, (size_t)c->num_layers * (size_t)max_seq * (size_t)kv_dim * sizeof(float));
+    s->key_cache   = (uint16_t *)zllm_aligned_alloc(64, (size_t)c->num_layers * (size_t)max_seq * (size_t)kv_dim * sizeof(uint16_t));
+    s->value_cache = (uint16_t *)zllm_aligned_alloc(64, (size_t)c->num_layers * (size_t)max_seq * (size_t)kv_dim * sizeof(uint16_t));
 }
 
 static void run_state_free(RunState *s) {
@@ -988,7 +1104,8 @@ static void run_state_free(RunState *s) {
     zllm_aligned_free(s->value_cache);
 }
 
-static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int pos, int compute_logits) {
+static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int pos,
+                         int compute_logits, const int *recent, int n_recent) {
     const ZllmConfig *c = &mdl->cfg;
     const int D = c->hidden_size;
     const int F = c->intermediate_size;
@@ -1009,6 +1126,7 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
 
     for (int l = 0; l < c->num_layers; l++) {
         const LayerWeights *lw = &mdl->layers[l];
+        double tp0 = s->do_profile ? zllm_now_ms() : 0.0;
         rmsnorm_fp32(s->xb, s->x, lw->in_norm, D, c->rms_norm_eps);
 
         matvec_linear(s->q, s->xb, &lw->wq, q_dim, D);
@@ -1019,10 +1137,14 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
         apply_rope_vec(s->k, c->num_kv_heads, c->head_dim, pos, c->rope_theta);
 
         size_t layer_off = (size_t)l * (size_t)s->max_seq * (size_t)kv_dim;
-        memcpy(s->key_cache   + layer_off + (size_t)pos * (size_t)kv_dim, s->k, (size_t)kv_dim * sizeof(float));
-        memcpy(s->value_cache + layer_off + (size_t)pos * (size_t)kv_dim, s->v, (size_t)kv_dim * sizeof(float));
+        uint16_t *k_dst = s->key_cache   + layer_off + (size_t)pos * (size_t)kv_dim;
+        uint16_t *v_dst = s->value_cache + layer_off + (size_t)pos * (size_t)kv_dim;
+        for (int i = 0; i < kv_dim; i++) {
+            k_dst[i] = zllm_fp32_to_fp16(s->k[i]);
+            v_dst[i] = zllm_fp32_to_fp16(s->v[i]);
+        }
 
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(guided)
         for (int h = 0; h < c->num_heads; h++) {
             const float *qh = s->q + h * c->head_dim;
             float *att = s->att_scores + (size_t)h * (size_t)s->max_seq;
@@ -1030,9 +1152,20 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
 
             float max_s = -1e30f;
             for (int t = 0; t <= pos; t++) {
-                const float *kh = s->key_cache + layer_off + (size_t)t * (size_t)kv_dim + kvh * c->head_dim;
+                const uint16_t *kh = s->key_cache + layer_off + (size_t)t * (size_t)kv_dim + kvh * c->head_dim;
                 float dot = 0.0f;
-                for (int d = 0; d < c->head_dim; d++) dot += qh[d] * kh[d];
+                int d = 0;
+#if ZLLM_HAS_AVX2 && defined(__F16C__)
+                __m256 vdot = _mm256_setzero_ps();
+                for (; d + 7 < c->head_dim; d += 8) {
+                    vdot = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kh + d))), vdot);
+                }
+                __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(vdot), _mm256_extractf128_ps(vdot, 1));
+                s4 = _mm_hadd_ps(s4, s4);
+                s4 = _mm_hadd_ps(s4, s4);
+                dot = _mm_cvtss_f32(s4);
+#endif
+                for (; d < c->head_dim; d++) dot += qh[d] * zllm_fp16_to_fp32(kh[d]);
                 dot *= inv_sqrt_d;
                 att[t] = dot;
                 if (dot > max_s) max_s = dot;
@@ -1045,32 +1178,84 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
             float *oh = s->xb + h * c->head_dim;
             for (int d = 0; d < c->head_dim; d++) oh[d] = 0.0f;
             for (int t = 0; t <= pos; t++) {
-                const float *vh = s->value_cache + layer_off + (size_t)t * (size_t)kv_dim + kvh * c->head_dim;
+                const uint16_t *vh = s->value_cache + layer_off + (size_t)t * (size_t)kv_dim + kvh * c->head_dim;
                 float a = att[t];
-                for (int d = 0; d < c->head_dim; d++) oh[d] += a * vh[d];
+                int d = 0;
+#if ZLLM_HAS_AVX2 && defined(__F16C__)
+                __m256 va = _mm256_set1_ps(a);
+                for (; d + 7 < c->head_dim; d += 8) {
+                    __m256 cur = _mm256_loadu_ps(oh + d);
+                    __m256 vv  = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vh + d)));
+                    _mm256_storeu_ps(oh + d, _mm256_fmadd_ps(va, vv, cur));
+                }
+#endif
+                for (; d < c->head_dim; d++) oh[d] += a * zllm_fp16_to_fp32(vh[d]);
             }
         }
 
         matvec_linear(s->xb2, s->xb, &lw->wo, D, q_dim);
         for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
+        double tp1 = s->do_profile ? zllm_now_ms() : 0.0;
 
         /* SwiGLU FFN with AVX-512 VPOPCNTDQ / AVX2 VPSHUFB Bit-Plane Kernels */
         rmsnorm_fp32(s->xb, s->x, lw->post_norm, D, c->rms_norm_eps);
         act_precomp_build(s->xb, D, &s->ap); /* amortized once across gate_proj + up_proj! */
-        matvec_bitplane3_simd(s->hb,  &s->ap, &lw->w_gate, F, D, s->keep_ratio, s->ts);
-        matvec_bitplane3_simd(s->hb2, &s->ap, &lw->w_up,   F, D, s->keep_ratio, s->ts);
-        for (int i = 0; i < F; i++) {
-            float g = s->hb[i];
-            s->hb[i] = (g / (1.0f + expf(-g))) * s->hb2[i];
+        if (s->keep_ratio >= 0.999f) {
+            /* Fused Dense Gate + Up + SwiGLU in a single OpenMP region */
+            const int n_tiles  = F / 16;
+            const int n_groups = D / 128;
+            #pragma omp parallel for schedule(guided)
+            for (int t = 0; t < n_tiles; t++) {
+                float ag[16] = {0}, au[16] = {0};
+                for (int g = 0; g < n_groups; g++) {
+                    size_t tg = (size_t)t * (size_t)n_groups + (size_t)g;
+                    int32_t d0[16], d1[16], d2[16];
+                    float xsc = s->ap.group_sc[g];
+                    plane_dot_simd(lw->w_gate.plane0  + tg * 256,       &s->ap, g, d0);
+                    plane_dot_simd(lw->w_gate.plane12 + tg * 512,       &s->ap, g, d1);
+                    plane_dot_simd(lw->w_gate.plane12 + tg * 512 + 256, &s->ap, g, d2);
+                    const uint16_t *scg = lw->w_gate.scales + tg * 16;
+                    for (int r = 0; r < 16; r++) ag[r] += zllm_fp16_to_fp32(scg[r]) * xsc * (float)(4 * d0[r] + 2 * d1[r] + d2[r]);
+
+                    plane_dot_simd(lw->w_up.plane0  + tg * 256,       &s->ap, g, d0);
+                    plane_dot_simd(lw->w_up.plane12 + tg * 512,       &s->ap, g, d1);
+                    plane_dot_simd(lw->w_up.plane12 + tg * 512 + 256, &s->ap, g, d2);
+                    const uint16_t *scu = lw->w_up.scales + tg * 16;
+                    for (int r = 0; r < 16; r++) au[r] += zllm_fp16_to_fp32(scu[r]) * xsc * (float)(4 * d0[r] + 2 * d1[r] + d2[r]);
+                }
+                for (int r = 0; r < 16; r++) {
+                    float gv = ag[r];
+                    s->hb[t * 16 + r] = (gv / (1.0f + expf(-gv))) * au[r];
+                }
+            }
+        } else {
+            matvec_bitplane3_simd(s->hb,  &s->ap, &lw->w_gate, F, D, s->keep_ratio, s->ts);
+            matvec_bitplane3_simd(s->hb2, &s->ap, &lw->w_up,   F, D, s->keep_ratio, s->ts);
+            for (int i = 0; i < F; i++) {
+                float g = s->hb[i];
+                s->hb[i] = (g / (1.0f + expf(-g))) * s->hb2[i];
+            }
         }
         act_precomp_build(s->hb, F, &s->ap);
         matvec_bitplane3_simd(s->xb2, &s->ap, &lw->w_down, D, F, s->keep_ratio, s->ts);
         for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
+        if (s->do_profile) {
+            double tp2 = zllm_now_ms();
+            s->prof_attn_ms += (tp1 - tp0);
+            s->prof_ffn_ms  += (tp2 - tp1);
+        }
     }
 
     if (!compute_logits) return -1;
+    double tpl0 = s->do_profile ? zllm_now_ms() : 0.0;
     rmsnorm_fp32(s->xb, s->x, mdl->final_norm, D, c->rms_norm_eps);
-    return lm_head_argmax_screened(s->xb, mdl, &s->ap, s->ts, s->lm_tiles, s->pin_tokens);
+    int tok = lm_head_argmax_screened(s->xb, mdl, &s->ap, s->ts, s->lm_tiles, s->pin_tokens,
+                                      s->stop_ids, s->n_stop, recent, n_recent, s->rep_penalty);
+    if (s->do_profile) {
+        s->prof_lm_ms += (zllm_now_ms() - tpl0);
+        s->prof_tokens++;
+    }
+    return tok;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1087,23 +1272,38 @@ static const char *detect_simd_name(void) {
 #endif
 }
 
+static int is_stop_token(const RunState *s, int tok) {
+    for (int i = 0; i < s->n_stop; i++) {
+        if (s->stop_ids[i] == tok) return 1;
+    }
+    return 0;
+}
+
+static void add_stop_token(RunState *s, int tok) {
+    if (tok < 0 || s->n_stop >= 8) return;
+    if (!is_stop_token(s, tok)) s->stop_ids[s->n_stop++] = tok;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "Usage: %s <model.zllm> [--prompt \"Hello\"] [--chat] [--tokens \"1,2,3\"] "
-                "[--steps 16] [--threads 0] [--keep-ratio 1.0] [--lm-tiles 512] [--pin-tokens 8192]\n",
+                "[--steps 64] [--threads 0] [--keep-ratio 1.0] [--lm-tiles 512] [--pin-tokens 8192] "
+                "[--repeat-penalty 1.10]\n",
                 argv[0]);
         return 1;
     }
     const char *model_path  = argv[1];
     const char *prompt_text = NULL;
     const char *tokens_str  = NULL;
-    int   use_chat   = 0;
-    int   steps      = 16;
-    int   threads    = 0;
-    float keep_ratio = 1.0f;
-    int   lm_tiles   = 512;
-    int   pin_tokens = 8192;
+    int   use_chat    = 0;
+    int   steps       = 64;
+    int   threads     = 0;
+    float keep_ratio  = 1.0f;
+    int   lm_tiles    = 512;
+    int   pin_tokens  = 8192;
+    float rep_penalty = 1.10f;
+    int   do_profile  = 0;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_text = argv[++i];
@@ -1114,6 +1314,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--keep-ratio") == 0 && i + 1 < argc) keep_ratio = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lm-tiles") == 0 && i + 1 < argc) lm_tiles = atoi(argv[++i]);
         else if (strcmp(argv[i], "--pin-tokens") == 0 && i + 1 < argc) pin_tokens = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) rep_penalty = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--profile") == 0) do_profile = 1;
     }
 #ifdef _OPENMP
     if (threads > 0) omp_set_num_threads(threads);
@@ -1174,7 +1376,13 @@ int main(int argc, char **argv) {
 
     int max_seq = n_prompt + steps + 16;
     RunState state;
-    run_state_alloc(&state, &mdl.cfg, max_seq, keep_ratio, lm_tiles, pin_tokens);
+    run_state_alloc(&state, &mdl.cfg, max_seq, keep_ratio, lm_tiles, pin_tokens, rep_penalty);
+    add_stop_token(&state, mdl.cfg.eos_token_id);
+    if (mdl.vocab.ht_ids) {
+        add_stop_token(&state, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10));
+        add_stop_token(&state, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|endoftext|>", 13));
+        add_stop_token(&state, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|eot_id|>", 10));
+    }
 
     printf("[zllm-run] ISA=%s | L=%d D=%d F=%d H=%d/%d V=%d | keep=%.2f | lm_screen=%s | threads=%d | mmap=%.2f ms\n",
            detect_simd_name(), mdl.cfg.num_layers, mdl.cfg.hidden_size, mdl.cfg.intermediate_size,
@@ -1185,13 +1393,13 @@ int main(int argc, char **argv) {
     double t_pref0 = zllm_now_ms();
     int next_tok = 0;
     for (int i = 0; i < n_prompt; i++) {
-        next_tok = forward_token(&mdl, &state, prompt[i], i, (i == n_prompt - 1));
+        next_tok = forward_token(&mdl, &state, prompt[i], i, (i == n_prompt - 1), NULL, 0);
     }
     double pref_ms = zllm_now_ms() - t_pref0;
 
     int gen_ids[2048];
     int n_gen = 0;
-    if (steps > 0) {
+    if (steps > 0 && !is_stop_token(&state, next_tok)) {
         gen_ids[n_gen++] = next_tok;
         if (prompt_text) {
             printf("OUTPUT: ");
@@ -1201,10 +1409,13 @@ int main(int argc, char **argv) {
     }
 
     double t_dec0 = zllm_now_ms();
+    state.do_profile = do_profile;
     int pos = n_prompt;
     for (int s = 1; s < steps && n_gen < 2048; s++) {
-        if (mdl.cfg.eos_token_id >= 0 && next_tok == mdl.cfg.eos_token_id) break;
-        next_tok = forward_token(&mdl, &state, next_tok, pos++, 1);
+        if (is_stop_token(&state, next_tok)) break;
+        int win = (n_gen < 64) ? n_gen : 64;
+        next_tok = forward_token(&mdl, &state, next_tok, pos++, 1, gen_ids + (n_gen - win), win);
+        if (is_stop_token(&state, next_tok)) break;
         gen_ids[n_gen++] = next_tok;
         if (prompt_text) {
             vocab_print_token(&mdl.vocab, next_tok);
@@ -1218,6 +1429,12 @@ int main(int argc, char **argv) {
     printf("[zllm-run] Prefill: %d tok in %.1f ms (%.2f tok/s) | Decode: %d tok in %.1f ms (%.2f tok/s)\n",
            n_prompt, pref_ms, (double)n_prompt * 1000.0 / (pref_ms > 1e-6 ? pref_ms : 1.0),
            n_gen, dec_ms, dec_tok_s);
+    if (do_profile && state.prof_tokens > 0) {
+        double n = (double)state.prof_tokens;
+        printf("[profile/tok] attn=%.2f ms | ffn=%.2f ms | lm_head=%.2f ms | sum=%.2f ms\n",
+               state.prof_attn_ms / n, state.prof_ffn_ms / n, state.prof_lm_ms / n,
+               (state.prof_attn_ms + state.prof_ffn_ms + state.prof_lm_ms) / n);
+    }
     printf("TOKENS:");
     for (int i = 0; i < n_gen; i++) printf("%s%d", (i == 0 ? " " : ","), gen_ids[i]);
     printf("\n");
