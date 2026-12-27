@@ -202,3 +202,96 @@ def test_qat_bitplane_linear_forward_backward_and_pack() -> None:
     assert len(packed["plane0"]) == 4 * 2 * 256
     assert len(packed["plane12"]) == 4 * 2 * 512
     assert len(packed["scales_fp16"]) == 4 * 2 * 16 * 2
+
+
+def test_kv_codec_c2_device_parity() -> None:
+    from zllm.kv_codec import decode_kv_c2_tensors_device
+
+    torch.manual_seed(11)
+    K = torch.randn((2, 2, 48, 128), dtype=torch.bfloat16)
+    V = torch.randn((2, 2, 48, 128), dtype=torch.bfloat16)
+    zstd = NativeZstd(level=3)
+    page, _ = encode_kv_c2(K, V, zstd=zstd)
+
+    K_cpu, V_cpu, S_cpu = decode_kv_c2_tensors(page, zstd=zstd)
+    K_dev, V_dev, S_dev = decode_kv_c2_tensors_device(page, device="cpu", dtype=torch.bfloat16, zstd=zstd)
+    assert S_dev == S_cpu
+    assert float((K_cpu - K_dev).abs().max().item()) == 0.0
+    assert float((V_cpu - V_dev).abs().max().item()) == 0.0
+
+
+def test_openai_server_endpoints_and_sse_stream() -> None:
+    import json
+    import threading
+    import urllib.request
+    from zllm.server import create_server
+
+    class _DummyRuntime:
+        model_name = "qwen2.5-1.5b-test"
+        backend_name = "mock"
+
+        def list_documents(self):
+            return [{"id": "aegis.txt", "tokens": 1147, "page_mib": 5.12, "last_used": 1.0}]
+
+        def chat_complete(self, messages, max_tokens=128, doc_id_override=None):
+            return {
+                "content": "Sendai",
+                "prompt_tokens": 1160,
+                "completion_tokens": 2,
+                "metrics": {
+                    "doc_id": doc_id_override or "aegis.txt",
+                    "route_score": 0.91,
+                    "route_ms": 0.2,
+                    "kv_load_ms": 42.0,
+                    "query_prefill_ms": 18.0,
+                    "ttft_ms": 60.0,
+                    "decode_ms": 12.0,
+                    "cache_hit_in_slot": False,
+                    "backend": "mock",
+                },
+            }
+
+    srv = create_server(_DummyRuntime(), host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+            health = json.loads(r.read().decode("utf-8"))
+            assert health["status"] == "ok" and health["documents"] == 1
+
+        with urllib.request.urlopen(f"{base}/v1/models", timeout=5) as r:
+            models = json.loads(r.read().decode("utf-8"))
+            assert models["object"] == "list" and models["data"][0]["id"] == "qwen2.5-1.5b-test"
+
+        with urllib.request.urlopen(f"{base}/v1/documents", timeout=5) as r:
+            docs = json.loads(r.read().decode("utf-8"))
+            assert docs["data"][0]["id"] == "aegis.txt"
+
+        # Non-streaming OpenAI chat completion
+        req = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({"model": "qwen2.5-1.5b-test", "messages": [{"role": "user", "content": "Where is Aegis?"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            comp = json.loads(r.read().decode("utf-8"))
+            assert comp["object"] == "chat.completion"
+            assert comp["choices"][0]["message"]["content"] == "Sendai"
+            assert comp["zllm_metrics"]["doc_id"] == "aegis.txt"
+
+        # Streaming SSE OpenAI chat completion
+        req_s = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "Where is Aegis?"}], "stream": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_s, timeout=5) as r:
+            body = r.read().decode("utf-8")
+            assert "data: [DONE]" in body and "Sendai" in body
+    finally:
+        srv.shutdown()
+        srv.server_close()

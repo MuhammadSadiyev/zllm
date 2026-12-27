@@ -468,8 +468,25 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .server import run_server
+
+    return run_server(
+        index_dir=args.index_dir,
+        host=args.host,
+        port=args.port,
+        model_override=args.model,
+        gguf_override=args.gguf,
+        llama_server_bin=args.llama_server,
+        threads=args.threads,
+        ngl=args.ngl,
+        device=args.device,
+        ctx_size=args.ctx_size,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="zllm", description="zLLM — CPU + NVMe local LLM acceleration CLI")
+    parser = argparse.ArgumentParser(prog="zllm", description="zLLM — CPU, GPU & NVMe local LLM acceleration CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_idx = sub.add_parser("index", help="Precompute 64 KiB-aligned INT4-KV + zstd pages for documents")
@@ -501,6 +518,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser("bench", help="Run the compiled C Bit-Plane FFN benchmark")
     p_bench.add_argument("--iters", type=int, default=20, help="Benchmark iterations")
     p_bench.set_defaults(func=cmd_bench)
+
+    p_srv = sub.add_parser("serve", help="Start a persistent OpenAI-compatible HTTP server (/v1/chat/completions)")
+    p_srv.add_argument("index_dir", help="Path to index directory created by `zllm index`")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    p_srv.add_argument("--model", default="", help="Override model ID from index manifest (pytorch backend)")
+    p_srv.add_argument("--gguf", default="", help="Override GGUF path from index manifest (llama-cpp backend)")
+    p_srv.add_argument("--llama-server", default="llama-server", help="Path to llama-server binary")
+    p_srv.add_argument("--threads", type=int, default=0, help="CPU threads for llama-server (0 = auto)")
+    p_srv.add_argument("--ngl", type=int, default=0, help="GPU layers to offload in llama-server (0 = CPU, 99 = full GPU)")
+    p_srv.add_argument("--device", default="auto", help="PyTorch device: auto, cuda:0, or cpu")
+    p_srv.add_argument("--ctx-size", type=int, default=4096, help="Context size for llama-server")
+    p_srv.set_defaults(func=cmd_serve)
     return parser
 
 

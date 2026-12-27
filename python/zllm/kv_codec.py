@@ -337,3 +337,95 @@ def decode_kv_c2(aligned_bytes: bytes, zstd: NativeZstd | None = None) -> Tuple[
     """Decode a 64 KiB-aligned C2 page into a Transformers DynamicCache."""
     K, V, S = decode_kv_c2_tensors(aligned_bytes, zstd=zstd)
     return build_dynamic_cache(K, V), S
+
+
+def decode_kv_c2_tensors_device(
+    aligned_bytes: bytes,
+    device: str | torch.device = "cuda",
+    dtype: torch.dtype | None = None,
+    zstd: NativeZstd | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    Decode a 64 KiB-aligned C2 page directly on `device` (CUDA / CPU).
+
+    Transfers the compact zstd-decompressed uint8 payload (~4x smaller than FP16/BF16 KV)
+    in a single host-to-device copy and unpacks/dequantizes INT4 K/V directly on `device`.
+    Produces bit-identical tensors to `decode_kv_c2_tensors` when `dtype=torch.bfloat16`.
+    """
+    import warnings
+
+    if zstd is None:
+        zstd = NativeZstd(level=3)
+    dev = torch.device(device)
+    out_dtype = dtype if dtype is not None else torch.bfloat16
+
+    magic, L, H, S, D, n_sinks, comp_len = struct.unpack_from(HEADER_FMT, aligned_bytes, 0)
+    if magic != MAGIC_C2:
+        raise ValueError(f"Expected magic {MAGIC_C2!r}, got {magic!r}")
+    S_body = S - n_sinks
+    payload = zstd.decompress(aligned_bytes[HEADER_SZ : HEADER_SZ + comp_len])
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="The given buffer is not writable")
+        payload_dev = torch.frombuffer(payload, dtype=torch.uint8).to(dev, non_blocking=False)
+
+    off = 0
+    sink_nbytes = L * H * n_sinks * D * 2
+    k_sinks = (
+        payload_dev[off : off + sink_nbytes]
+        .view(torch.uint16)
+        .view(torch.bfloat16)
+        .view(L, H, n_sinks, D)
+        .to(out_dtype)
+    )
+    off += sink_nbytes
+    v_sinks = (
+        payload_dev[off : off + sink_nbytes]
+        .view(torch.uint16)
+        .view(torch.bfloat16)
+        .view(L, H, n_sinks, D)
+        .to(out_dtype)
+    )
+    off += sink_nbytes
+
+    k_nbytes = L * H * S_body * (D // 2)
+    k_ch_meta = L * H * D * 2
+    k_packed = payload_dev[off : off + k_nbytes].view(L, H, S_body, D // 2)
+    off += k_nbytes
+    k_sc = payload_dev[off : off + k_ch_meta].view(torch.float16).view(L, H, 1, D).to(out_dtype)
+    off += k_ch_meta
+    k_min = payload_dev[off : off + k_ch_meta].view(torch.float16).view(L, H, 1, D).to(out_dtype)
+    off += k_ch_meta
+
+    K_body = torch.empty((L, H, S_body, D), device=dev, dtype=out_dtype)
+    K_body[..., 0::2] = (k_packed & 0x0F).to(out_dtype)
+    K_body[..., 1::2] = (k_packed >> 4).to(out_dtype)
+    K_body.mul_(k_sc).add_(k_min)
+
+    v_nbytes = L * H * S_body * (D // 2)
+    v_meta = L * H * S_body * 2
+    v_packed = payload_dev[off : off + v_nbytes].view(L, H, S_body, D // 2)
+    off += v_nbytes
+    v_sc = payload_dev[off : off + v_meta].view(torch.float16).view(L, H, S_body, 1).to(out_dtype)
+    off += v_meta
+    v_min = payload_dev[off : off + v_meta].view(torch.float16).view(L, H, S_body, 1).to(out_dtype)
+
+    V_body = torch.empty((L, H, S_body, D), device=dev, dtype=out_dtype)
+    V_body[..., 0::2] = (v_packed & 0x0F).to(out_dtype)
+    V_body[..., 1::2] = (v_packed >> 4).to(out_dtype)
+    V_body.mul_(v_sc).add_(v_min)
+
+    K = torch.cat([k_sinks, K_body], dim=2).contiguous()
+    V = torch.cat([v_sinks, V_body], dim=2).contiguous()
+    return K, V, S
+
+
+def decode_kv_c2_device(
+    aligned_bytes: bytes,
+    device: str | torch.device = "cuda",
+    dtype: torch.dtype | None = None,
+    zstd: NativeZstd | None = None,
+) -> Tuple[object, int]:
+    """Decode a 64 KiB-aligned C2 page directly into a Transformers DynamicCache on `device`."""
+    K, V, S = decode_kv_c2_tensors_device(aligned_bytes, device=device, dtype=dtype, zstd=zstd)
+    return build_dynamic_cache(K, V), S

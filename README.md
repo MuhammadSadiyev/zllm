@@ -89,13 +89,25 @@ To run the full `Qwen/Qwen2.5-1.5B-Instruct` accuracy & TTFT benchmarks (require
 ```bash
 python3 benchmarks/bench_kv_prefill.py --model Qwen/Qwen2.5-1.5B-Instruct
 python3 benchmarks/bench_lm_head.py --model Qwen/Qwen2.5-1.5B-Instruct
+python3 benchmarks/bench_vllm_vs_zllm.py --model Qwen/Qwen2.5-1.5B-Instruct
+```
+
+### OpenAI-Compatible Server (`v0.3`: `zllm serve`)
+
+Start a persistent warm server (`GET /health`, `GET /v1/models`, `GET /v1/documents`, `POST /v1/chat/completions` with JSON & SSE streaming) that plugs directly into Open WebUI, LM Studio, Continue, or the OpenAI Python SDK:
+```bash
+# 1. Index a folder of documents once (CPU or GPU via --ngl 99)
+zllm index ./docs --out ./idx --backend llama-cpp --gguf model.gguf --ngl 99 --max-cache-gb 10
+
+# 2. Serve persistently on http://127.0.0.1:8000/v1 (zero per-request startup)
+zllm serve ./idx --ngl 99 --port 8000
 ```
 
 ---
 
-## Current Limitations & Roadmap (`v0.2` → `v1.0`)
+## Current Limitations & Roadmap (`v0.3` → `v1.0`)
 
-`zLLM` is a **modular systems and kernel engine** with a working `zllm index`/`zllm ask` CLI (`pytorch` + `llama-cpp` CPU/GPU backends), not yet a monolithic replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
+`zLLM` is a **modular systems and kernel engine** with a working `zllm index` / `zllm ask` / `zllm serve` CLI (`pytorch` + `llama-cpp` CPU/GPU backends, OpenAI-compatible HTTP API), not yet a monolithic standalone C++ replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
 
 - **`lm_head` Screening Tail Distribution (`D_KL`):** Base `M = 512` Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) with mean Top-50 `D_KL = 0.0926`. Enabling the new **pinned top-8,192 BPE hot-token cache** (`--pin-tokens 8192`) cuts mean Top-50 `D_KL` to **`0.0436`** (`< 0.05`) with **99.50% Top-1 / 98.70% Top-5** (BF16 Stage-2) while still skipping **85.63% DRAM** (`67.08 MB`, `INT8 W8A16`).
 - **Single-Document Top-1 Prefill Scope:** Experiment 3 validates single-document (`k = 1`) KV-page loading with clean RoPE offsets. *`v0.2` roadmap:* multi-document (`k > 1`) CacheBlend-style selective recomputation + `llama.cpp` / `ggml` plugin integration backed by `io_uring` lookahead prefetching.
