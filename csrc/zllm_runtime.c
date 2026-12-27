@@ -55,6 +55,7 @@ typedef struct {
     float rope_theta;
     int   tie_word_embeddings;
     int   eos_token_id;
+    int   ffn_hadamard;
 } ZllmConfig;
 
 typedef struct {
@@ -376,6 +377,7 @@ static int zllm_model_bind(const ZllmMmap *m, ZllmModel *mdl) {
     mdl->cfg.rope_theta          = (float)parse_json_number(cfg_p, crem, "rope_theta", 1000000.0);
     mdl->cfg.tie_word_embeddings = parse_json_bool(cfg_p, crem, "tie_word_embeddings", 1);
     mdl->cfg.eos_token_id        = (int)parse_json_number(cfg_p, crem, "eos_token_id", -1);
+    mdl->cfg.ffn_hadamard        = (int)parse_json_number(m->manifest, m->manifest_len, "ffn_hadamard", 0);
 
     if (load_linear_weight(m, "model.embed_tokens", &mdl->embed_tokens, 1) != 0) return -1;
     mdl->final_norm = (const float *)find_tensor_ptr(m, "model.norm.weight", NULL);
@@ -754,6 +756,68 @@ static void rmsnorm_fp32(float *out, const float *x, const float *w, int n, floa
     for (int i = 0; i < n; i++) ss += x[i] * x[i];
     float inv = 1.0f / sqrtf(ss / (float)n + eps);
     for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
+}
+
+/* Unnormalized Block-128 Walsh-Hadamard Transform (pure add/sub, zero multiplies;
+ * 1/sqrt(128) is folded offline into bp3 weight scales). Fits in 16 AVX2 YMM regs! */
+static void fwht_128_vec(float *x, int n) {
+    for (int base = 0; base < n; base += 128) {
+        float *p = x + base;
+#if ZLLM_HAS_AVX2
+        const __m256 s1 = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+        const __m256 s2 = _mm256_setr_ps(0.0f,  0.0f, -0.0f, -0.0f, 0.0f,  0.0f, -0.0f, -0.0f);
+        const __m256 s4 = _mm256_setr_ps(0.0f,  0.0f,  0.0f,  0.0f, -0.0f, -0.0f, -0.0f, -0.0f);
+        __m256 v[16];
+        for (int i = 0; i < 16; i++) {
+            __m256 t = _mm256_loadu_ps(p + i * 8);
+            /* Stage 1 (stride 1) */
+            t = _mm256_add_ps(_mm256_xor_ps(t, s1), _mm256_permute_ps(t, 0xB1));
+            /* Stage 2 (stride 2) */
+            t = _mm256_add_ps(_mm256_xor_ps(t, s2), _mm256_permute_ps(t, 0x4E));
+            /* Stage 3 (stride 4) */
+            t = _mm256_add_ps(_mm256_xor_ps(t, s4), _mm256_permute2f128_ps(t, t, 0x01));
+            v[i] = t;
+        }
+        /* Stage 4 (stride 8 -> pairs of 1 vector) */
+        for (int i = 0; i < 16; i += 2) {
+            __m256 a = v[i], b = v[i + 1];
+            v[i]     = _mm256_add_ps(a, b);
+            v[i + 1] = _mm256_sub_ps(a, b);
+        }
+        /* Stage 5 (stride 16 -> pairs of 2 vectors) */
+        for (int i = 0; i < 16; i += 4) {
+            for (int k = 0; k < 2; k++) {
+                __m256 a = v[i + k], b = v[i + k + 2];
+                v[i + k]     = _mm256_add_ps(a, b);
+                v[i + k + 2] = _mm256_sub_ps(a, b);
+            }
+        }
+        /* Stage 6 (stride 32 -> pairs of 4 vectors) */
+        for (int i = 0; i < 16; i += 8) {
+            for (int k = 0; k < 4; k++) {
+                __m256 a = v[i + k], b = v[i + k + 4];
+                v[i + k]     = _mm256_add_ps(a, b);
+                v[i + k + 4] = _mm256_sub_ps(a, b);
+            }
+        }
+        /* Stage 7 (stride 64 -> pairs of 8 vectors) */
+        for (int k = 0; k < 8; k++) {
+            __m256 a = v[k], b = v[k + 8];
+            _mm256_storeu_ps(p + k * 8,       _mm256_add_ps(a, b));
+            _mm256_storeu_ps(p + (k + 8) * 8, _mm256_sub_ps(a, b));
+        }
+#else
+        for (int len = 1; len < 128; len <<= 1) {
+            for (int i = 0; i < 128; i += (len << 1)) {
+                for (int j = 0; j < len; j++) {
+                    float a = p[i + j], b = p[i + j + len];
+                    p[i + j]       = a + b;
+                    p[i + j + len] = a - b;
+                }
+            }
+        }
+#endif
+    }
 }
 
 static void matvec_linear(float *out, const float *x, const LinearWeight *w, int M, int K) {
@@ -1151,6 +1215,7 @@ typedef struct {
     TileScore     *ts;
     double         prof_attn_ms;
     double         prof_ffn_ms;
+    double         prof_fwht_ms;
     double         prof_lm_ms;
     int            prof_tokens;
     int            do_profile;
@@ -1178,6 +1243,7 @@ static void run_state_alloc(RunState *s, const ZllmConfig *c, int max_seq,
     s->n_stop      = 0;
     s->prof_attn_ms = 0.0;
     s->prof_ffn_ms  = 0.0;
+    s->prof_fwht_ms = 0.0;
     s->prof_lm_ms   = 0.0;
     s->prof_tokens  = 0;
     s->do_profile   = 0;
@@ -1307,6 +1373,9 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
 
         /* SwiGLU FFN with AVX-512 VPOPCNTDQ / AVX2 VPSHUFB Bit-Plane Kernels */
         rmsnorm_fp32(s->xb, s->x, lw->post_norm, D, c->rms_norm_eps);
+        double tfw0 = (s->do_profile && c->ffn_hadamard == 128) ? zllm_now_ms() : 0.0;
+        if (c->ffn_hadamard == 128) fwht_128_vec(s->xb, D);
+        double fwht_l_ms = (s->do_profile && c->ffn_hadamard == 128) ? (zllm_now_ms() - tfw0) : 0.0;
         act_precomp_build(s->xb, D, &s->ap); /* amortized once across gate_proj + up_proj! */
         if (s->keep_ratio >= 0.999f) {
             /* Fused Dense Gate + Up + SwiGLU in a single OpenMP region */
@@ -1344,13 +1413,19 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
                 s->hb[i] = (g / (1.0f + expf(-g))) * s->hb2[i];
             }
         }
+        if (c->ffn_hadamard == 128) {
+            double tfw1 = s->do_profile ? zllm_now_ms() : 0.0;
+            fwht_128_vec(s->hb, F);
+            if (s->do_profile) fwht_l_ms += (zllm_now_ms() - tfw1);
+        }
         act_precomp_build(s->hb, F, &s->ap);
         matvec_bitplane3_simd(s->xb2, &s->ap, &lw->w_down, D, F, s->keep_ratio, s->ts);
         for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
         if (s->do_profile) {
             double tp2 = zllm_now_ms();
             s->prof_attn_ms += (tp1 - tp0);
-            s->prof_ffn_ms  += (tp2 - tp1);
+            s->prof_fwht_ms += fwht_l_ms;
+            s->prof_ffn_ms  += (tp2 - tp1) - fwht_l_ms;
         }
     }
 
@@ -1722,13 +1797,16 @@ static void zllm_cuda_launch_linear(CudaRuntime *cr, CUdeviceptr d_out, CUdevice
     }
 }
 
-static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int compute_logits, float rep_penalty) {
+static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int compute_logits,
+                                   float rep_penalty, int pin_end) {
     const ZllmConfig *c = &mdl->cfg;
     int D = c->hidden_size, F = c->intermediate_size, V = c->vocab_size;
     int q_dim = c->num_heads * c->head_dim, kv_dim = c->num_kv_heads * c->head_dim;
     int n_heads = c->num_heads, n_kv_heads = c->num_kv_heads, head_dim = c->head_dim;
     int max_seq = cr->max_seq;
     float eps = c->rms_norm_eps, theta = c->rope_theta;
+    int no_fwht = 0;
+    int do_fwht = (c->ffn_hadamard == 128) ? 1 : 0;
 
     {
         unsigned int grid = (unsigned int)((D + 255) / 256);
@@ -1744,7 +1822,7 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
     for (int l = 0; l < c->num_layers; l++) {
         const CudaLayer *cl = &cr->layers[l];
         {
-            void *args[] = { &cr->d_xb, &cr->d_x, (void *)&cl->in_norm, &D, &eps };
+            void *args[] = { &cr->d_xb, &cr->d_x, (void *)&cl->in_norm, &D, &eps, &no_fwht };
             cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
         }
         if (cl->wq.is_q4 && cl->wk.is_q4 && cl->wv.is_q4) {
@@ -1777,7 +1855,7 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
         zllm_cuda_launch_linear(cr, cr->d_x, cr->d_xb, &cl->wo, D, q_dim, 1);
 
         {
-            void *args[] = { &cr->d_xb, &cr->d_x, (void *)&cl->post_norm, &D, &eps };
+            void *args[] = { &cr->d_xb, &cr->d_x, (void *)&cl->post_norm, &D, &eps, &do_fwht };
             cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
         }
         {
@@ -1788,6 +1866,10 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
                 &F, &D
             };
             cr->api.cuLaunchKernel(cr->fn_fused_swiglu_bp3, (unsigned int)(F / 16), 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
+        }
+        if (do_fwht) {
+            void *args[] = { &cr->d_hb, &F };
+            cr->api.cuLaunchKernel(cr->fn_fwht_128, (unsigned int)(F / 128), 1, 1, 128, 1, 1, 0, cr->stream, args, NULL);
         }
         {
             void *args[] = {
@@ -1801,13 +1883,12 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
 
     if (!compute_logits) return;
     {
-        void *args[] = { &cr->d_xb, &cr->d_x, &cr->d_final_norm, &D, &eps };
+        void *args[] = { &cr->d_xb, &cr->d_x, &cr->d_final_norm, &D, &eps, &no_fwht };
         cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
     }
     int n_blocks = 512;
     if (cr->d_lm_p0 && cr->d_lm_p0_sc) {
         int n_tiles = V / 16;
-        int pin_end = 4096;
         {
             void *args[] = { &cr->d_tile_scores, &cr->d_blk_val, &cr->d_xb, &cr->d_lm_p0, &cr->d_lm_p0_sc, &n_tiles, &D };
             cr->api.cuLaunchKernel(cr->fn_lm_screen_p0, (unsigned int)n_tiles, 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
@@ -1833,7 +1914,7 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
 }
 
 static int zllm_cuda_forward_token(CudaRuntime *cr, const ZllmModel *mdl, int token_id, int pos,
-                                   int compute_logits, const int *recent, int n_recent, float rep_penalty) {
+                                   int compute_logits, const int *recent, int n_recent, float rep_penalty, int pin_end) {
     int V = mdl->cfg.vocab_size;
     if (token_id < 0 || token_id >= V) token_id = 0;
     int nr = (n_recent > 64) ? 64 : n_recent;
@@ -1844,22 +1925,22 @@ static int zllm_cuda_forward_token(CudaRuntime *cr, const ZllmModel *mdl, int to
     }
 
     if (!compute_logits) {
-        zllm_cuda_enqueue_step(cr, mdl, 0, rep_penalty);
+        zllm_cuda_enqueue_step(cr, mdl, 0, rep_penalty, pin_end);
         return -1;
     }
 
     if (!cr->graph_ready) {
         if (cr->api.cuStreamBeginCapture_v2(cr->stream, 0) == CUDA_SUCCESS) {
-            zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty);
+            zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end);
             if (cr->api.cuStreamEndCapture(cr->stream, &cr->decode_graph) == CUDA_SUCCESS &&
                 cr->api.cuGraphInstantiateWithFlags(&cr->decode_graph_exec, cr->decode_graph, 0) == CUDA_SUCCESS) {
                 cr->graph_ready = 1;
                 cr->api.cuGraphLaunch(cr->decode_graph_exec, cr->stream);
             } else {
-                zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty);
+                zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end);
             }
         } else {
-            zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty);
+            zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end);
         }
     } else {
         cr->api.cuGraphLaunch(cr->decode_graph_exec, cr->stream);
@@ -1913,6 +1994,7 @@ int main(int argc, char **argv) {
     const char *save_kv     = NULL;
     const char *load_kv     = NULL;
     const char *tokens_str  = NULL;
+    const char *dump_logits = NULL;
     int   use_chat    = 0;
     int   use_gpu     = 0;
     int   interactive = 0;
@@ -1934,6 +2016,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--save-kv") == 0 && i + 1 < argc) save_kv = argv[++i];
         else if (strcmp(argv[i], "--load-kv") == 0 && i + 1 < argc) load_kv = argv[++i];
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens_str = argv[++i];
+        else if (strcmp(argv[i], "--dump-logits") == 0 && i + 1 < argc) dump_logits = argv[++i];
         else if (strcmp(argv[i], "--chat") == 0) use_chat = 1;
         else if (strcmp(argv[i], "--gpu") == 0) use_gpu = 1;
         else if (strcmp(argv[i], "--interactive") == 0 || strcmp(argv[i], "-i") == 0) { interactive = 1; use_chat = 1; }
@@ -2202,10 +2285,23 @@ int main(int argc, char **argv) {
         double t_p0 = zllm_now_ms();
         int next_tok = 0, pos = 0;
         for (int i = 0; i < n_prompt; i++) {
-            next_tok = zllm_cuda_forward_token(&cr, &mdl, prompt[i], pos++, (i == n_prompt - 1), NULL, 0, rep_penalty);
+            next_tok = zllm_cuda_forward_token(&cr, &mdl, prompt[i], pos++, (i == n_prompt - 1), NULL, 0, rep_penalty, pin_tokens);
         }
         cr.api.cuCtxSynchronize();
         double p_ms = zllm_now_ms() - t_p0;
+
+        if (dump_logits) {
+            float *h_xb = (float *)malloc((size_t)mdl.cfg.hidden_size * sizeof(float));
+            float *h_lg = (float *)malloc((size_t)mdl.cfg.vocab_size * sizeof(float));
+            cr.api.cuMemcpyDtoH_v2(h_xb, cr.d_xb, (size_t)mdl.cfg.hidden_size * sizeof(float));
+            #pragma omp parallel for schedule(static)
+            for (int v = 0; v < mdl.cfg.vocab_size; v++) {
+                h_lg[v] = dot_linear_row(&mdl.lm_head, v, h_xb, mdl.cfg.hidden_size);
+            }
+            FILE *fp = fopen(dump_logits, "wb");
+            if (fp) { fwrite(h_lg, sizeof(float), (size_t)mdl.cfg.vocab_size, fp); fclose(fp); }
+            free(h_xb); free(h_lg);
+        }
 
         int gen_ids[2048], n_gen = 0;
         int stopped = 0;
@@ -2217,7 +2313,7 @@ int main(int argc, char **argv) {
         double t_d0 = zllm_now_ms();
         for (int s = 1; s < steps && n_gen < 2048 && !stopped; s++) {
             int win = (n_gen < 64) ? n_gen : 64;
-            next_tok = zllm_cuda_forward_token(&cr, &mdl, next_tok, pos++, 1, gen_ids + (n_gen - win), win, rep_penalty);
+            next_tok = zllm_cuda_forward_token(&cr, &mdl, next_tok, pos++, 1, gen_ids + (n_gen - win), win, rep_penalty, pin_tokens);
             for (int k = 0; k < n_stop; k++) if (next_tok == stop_ids[k]) stopped = 1;
             if (stopped) break;
             gen_ids[n_gen++] = next_tok;
@@ -2268,6 +2364,17 @@ int main(int argc, char **argv) {
         next_tok = forward_token(&mdl, &state, prompt[i], pos++, (need_logits && i == n_prompt - 1), NULL, 0);
     }
     double pref_ms = zllm_now_ms() - t_pref0;
+
+    if (dump_logits) {
+        float *h_lg = (float *)malloc((size_t)mdl.cfg.vocab_size * sizeof(float));
+        #pragma omp parallel for schedule(static)
+        for (int v = 0; v < mdl.cfg.vocab_size; v++) {
+            h_lg[v] = dot_linear_row(&mdl.lm_head, v, state.xb, mdl.cfg.hidden_size);
+        }
+        FILE *fp = fopen(dump_logits, "wb");
+        if (fp) { fwrite(h_lg, sizeof(float), (size_t)mdl.cfg.vocab_size, fp); fclose(fp); }
+        free(h_lg);
+    }
 
     if (save_kv) {
         double t_sv0 = zllm_now_ms();
@@ -2322,9 +2429,9 @@ int main(int argc, char **argv) {
     }
     if (do_profile && state.prof_tokens > 0) {
         double n = (double)state.prof_tokens;
-        printf("[profile/tok] attn=%.2f ms | ffn=%.2f ms | lm_head=%.2f ms | sum=%.2f ms\n",
-               state.prof_attn_ms / n, state.prof_ffn_ms / n, state.prof_lm_ms / n,
-               (state.prof_attn_ms + state.prof_ffn_ms + state.prof_lm_ms) / n);
+        printf("[profile/tok] attn=%.2f ms | ffn=%.2f ms | fwht=%.2f ms | lm_head=%.2f ms | sum=%.2f ms\n",
+               state.prof_attn_ms / n, state.prof_ffn_ms / n, state.prof_fwht_ms / n, state.prof_lm_ms / n,
+               (state.prof_attn_ms + state.prof_ffn_ms + state.prof_fwht_ms + state.prof_lm_ms) / n);
     }
     printf("TOKENS:");
     for (int i = 0; i < n_gen; i++) printf("%s%d", (i == 0 ? " " : ","), gen_ids[i]);

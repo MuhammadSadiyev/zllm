@@ -162,7 +162,7 @@ First end-to-end Quantization-Aware Training (QAT) pilot using `python/zllm/qat.
 | Stage | Steps | WikiText-2 PPL (↓) | RAG Factual QA | Training Loss | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | **FP16 Teacher Baseline** | 0 | **12.33** | 66.7% (2/3)* | — | *3rd answer was `"$275 million"` vs substring `"275m"` |
-| **0-step PTQ (Dense 3-Plane)** | 0 | 1,583.48 | 0.0% (0/3) | — | Uncalibrated 3-bit collapses to gibberish |
+| **0-step PTQ (Dense 3-Plane, T4 FP16)** | 0 | 1,583.48 | 0.0% (0/3) | — | Uncalibrated 3-bit collapses to gibberish |
 | **0-step PTQ (Sparse Top-25%)** | 0 | 1,911,518.96 | 0.0% (0/3) | — | Uncalibrated 2-phase sparse collapses |
 | **Phase 1 QAT — Dense 3-Plane (`keep=1.0`)** | **250** | **44.36** (**35.7× ↓**) | **66.7% (2/3)** | `9.93 -> 1.94` | Restores fluent English + exact RAG (`"Sendai"`, `"Dr. Kenji Sato"`) in ~1M tokens |
 | **Phase 2 QAT — Sparse Top-25% (`keep=0.25`)** | 350 | 197.79 (**9,664× ↓**) | 0.0% (0/3) | `8.77 -> 3.28` | Restores grammatical prose; needs larger token budget (50M–500M tok) for full factual accuracy |
@@ -178,7 +178,7 @@ Scaling `benchmarks/train_qat_dense3.py` to **1,000 steps (`4.10M` tokens, `Adam
 | Checkpoint | Tokens Seen | WikiText-2 PPL (↓) | RAG Factual QA | Math QA | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | **BF16 Teacher** | 0 | **12.343** | 66.7% (2/3) | 100.0% (2/2) | Reference |
-| **0-step PTQ (Dense 3-Plane)** | 0 | 1,550.143 | 0.0% (0/3) | 0.0% (0/2) | Uncalibrated |
+| **0-step PTQ (Dense 3-Plane, A100 BF16)** | 0 | 1,550.143 | 0.0% (0/3) | 0.0% (0/2) | Uncalibrated |
 | **Step 300** | 1.23M | 50.709 | 0.0% (0/3) | 0.0% (0/2) | Loss `10.17 -> 3.46` |
 | **Step 600** | 2.46M | 43.523 | 0.0% (0/3) | 0.0% (0/2) | Exported `839.72 MiB` |
 | **Step 1,000** | **4.10M** | **30.057** (**51.6× ↓**) | **66.7% (2/3)** | **50.0% (1/2)** | First 3-bit Math solve (`150km`) + `"Sendai"`, `"Dr. Kenji Sato"` |
@@ -195,4 +195,40 @@ Repacking Attention projections (`Q/K/V/O`) to group-32 `INT4` (`scripts/repack_
 | `llama.cpp b13717` (`Q4_K_M`, RTX 4050 CUDA) | `1,065 MiB` VRAM | `144.56 ± 1.43 tok/s` | `ggml-cuda.dll` (`tg64`) | Coherent FP16-grade |
 | **`zLLM` `zllm-run.exe --gpu` (RTX 4050 CUDA `sm_89`)** | **`771.1 MiB` VRAM** | **`151.06 tok/s`** (**+4.5%**) | CUDA Graphs + Shared-mem 256t Bit-Plane FFN + Fused QKV INT4 + Register Online-Softmax GQA + 256t GPU Plane-0 `lm_head` (`prefill 175.84 tok/s`, zero CUDA SDK/MSVC) | `"The capital of France is Paris. It was founded in 1254..."` |
 
-> **Honest Quality Note:** At 1,000 QAT steps (`4.10M` tokens, `PPL 30.06`), the standalone C binary generates coherent, factually grounded answers for simple prompts and RAG extraction (`66.7%`), while complex reasoning/history facts still require longer QAT runs (3,000+ steps / 12M+ tokens) to approach full FP16 quality (`PPL ~15-17`).
+> **Honest Quality Note:** At 3,000 QAT steps (`12.29M` tokens on A100-80GB, `PPL 24.20` in PyTorch / `24.43` unpacked `.zllm`), the standalone C/CUDA binary produces coherent English, solves simple arithmetic (`60 km/h * 2.5 h = 150 km`), and extracts facts in RAG (`66.7%`), but still trails full FP16/Q4_K_M on WikiText-2 PPL (`24.43` vs `12.35`). This motivated our zero-QAT `SmoothQuant + H_128 + GPTQ` pipeline below, which drops `.zllm` PPL from `24.43` to **`14.04`** in `6.8 minutes` on a single RTX 4050.
+
+---
+
+## 8. Zero-QAT SmoothQuant + Block-128 Hadamard (`H_128`) + GPTQ `bp3` (`v0.8.2`)
+
+Our 3-plane dyadic Bit-Plane grid `{-7, -5, -3, -1, +1, +3, +5, +7} * scale_fp16` (`group_size=128`, `3.125 bits/weight`) has no `0` level and no zero-point, so plain GPTQ stalls at `PPL 62.05` on `Qwen2.5-1.5B-Instruct` due to FFN channel outliers. Folding diagonal SmoothQuant scaling (`post_attention_layernorm <-> gate/up`, `up_proj <-> down_proj`) offline and applying a Block-128 Walsh-Hadamard rotation (`H_128`, with `1/sqrt(128)` folded offline into `bp3_scales` and pure add/sub 7-stage `fwht_128` online) eliminates outlier clipping and fixes CPU `int8_g128` activation collapse (`scripts/export_h128_gptq_bp3.py`, **`406.2 s` / `6.8 min`** on 1x RTX 4050 6 GB, **`1.38 GiB`** peak VRAM, **0 QAT**).
+
+### Apples-to-Apples WikiText-2 PPL (`Qwen/Qwen2.5-1.5B-Instruct`, `64 x 512`, `ctx=512`, `stride=512`)
+
+| Model | File Size | WikiText-2 PPL (↓) | ΔPPL (vs BF16) | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| Original `Qwen2.5-1.5B-Instruct` (BF16) | `3,090 MiB` | **12.3480** | `0.0000` | Reference baseline |
+| `llama.cpp Q4_K_M` (GGUF) | `1,065 MiB` | **13.0649** | `+0.7169` | Standard 4-bit GGUF |
+| Old A100 QAT `s3000` (`.zllm` unpacked) | `775.22 MiB` | `24.4251` | `+12.0771` | 66.8 min on A100-80GB (`12.29M` tok) |
+| Plain GPTQ `bp3` (`.zllm` unpacked, no `H_128`/AWQ) | `775.22 MiB` | `62.0517` | `+49.7037` | Fails GO/NO-GO due to `0`-free grid outliers |
+| **`SmoothQuant + H_128 + GPTQ bp3` (Real `.zllm`, GPU FP act)** | **`775.22 MiB`** | **`14.0437`** | **`+1.6957`** | **0 QAT, 6.8 min on RTX 4050** (`10.4` PPL better than A100 QAT) |
+| **`SmoothQuant + H_128 + GPTQ bp3` (Real `.zllm`, CPU `int8_g128` act)** | **`775.22 MiB`** | **`14.0433`** | **`+1.6953`** | CPU `int8_g128` collapse completely eliminated (`-0.0004` diff) |
+
+### 1-Step Logits Parity & Live Decode Speed (`qwen2.5-1.5b-h128-gptq-bp3.zllm`)
+
+- **1-Step Logits Parity (`"What is 2+2?"`, `V = 151,936`):**
+  - `zllm-run --gpu` vs PyTorch: `max_abs_diff = 0.4432`, `mean_abs_diff = 0.0652`, **`cos = 0.999618`**, `Top-1 = 17 vs 17`
+  - `zllm-run` CPU vs PyTorch: `max_abs_diff = 0.5290`, `mean_abs_diff = 0.0837`, **`cos = 0.999370`**, `Top-1 = 17 vs 17`
+  - `zllm-run --gpu` vs CPU: `max_abs_diff = 0.3072`, `mean_abs_diff = 0.0521`, **`cos = 0.999769`**, `Top-1 = 17 vs 17`
+- **Live Throughput (Intel Core i5-13420H + NVIDIA RTX 4050 6 GB, 5 runs on GPU):**
+
+| Backend & `lm_head` Setting | `tg64` Decode | `tg128` Decode | `fwht_128` Overhead | Memory |
+| :--- | ---: | ---: | ---: | ---: |
+| `llama.cpp b13717 Q4_K_M` (CPU 12t) | `39.49 ± 2.60 tok/s` | — | — | `1,065 MiB` |
+| **`zllm-run` CPU 8t (`lm=256, pin=4096`)** | — | **`44.31 tok/s`** | **`0.06 ms/tok`** (`0.27%`) | **`775.2 MiB`** |
+| **`zllm-run` CPU 8t (`lm=512, pin=8192`, `D_KL=0.0436`)** | — | **`43.14 tok/s`** (84 tok) | **`0.06 ms/tok`** (`0.26%`) | **`775.2 MiB`** |
+| `llama.cpp b13717 Q4_K_M` (RTX 4050 CUDA) | `144.56 ± 1.43 tok/s` | — | — | `1,065 MiB` VRAM |
+| **`zllm-run --gpu` (`lm=256, pin=4096`, 5 runs)** | **`144.95 ± 7.68 tok/s`** (`148.62` warm) | `136.75 ± 2.61 tok/s` | `~0.00 ms/tok` (`tg64`) | **`771.7 MiB` VRAM** |
+| **`zllm-run --gpu` (`lm=512, pin=8192`, 5 runs)** | **`144.27 ± 0.81 tok/s`** | `137.39 ± 7.13 tok/s` | `~0.00 ms/tok` (`tg64`) | **`771.7 MiB` VRAM** |
+
+> **Honest Quality Note:** On `qwen2.5-1.5b-h128-gptq-bp3.zllm` (`PPL 14.04`), prose, Python code snippets, and 3-bullet technical summaries are fluent with clean `<|im_end|>` stops and exact CPU/GPU parity. On delicate multi-step reasoning traps like the Bat-and-Ball word problem, 3.125-bit quantization on a 1.5B model can still slip relative to BF16 (`$0.30` vs BF16 `$0.05`).

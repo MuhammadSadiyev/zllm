@@ -22,7 +22,7 @@
 
 The goal of `zLLM` is to make local AI models fast on everyday laptops, servers, and GPUs with minimal setup.
 
-It saves compressed document memory directly on your SSD (answering questions over long files **15x to 21x faster** without re-reading them), provides a drop-in OpenAI API server (`zllm serve`), and includes a standalone C engine (`zllm-run`) with its own `.zllm` single-file model format.
+It saves compressed document memory directly on your SSD (answering questions over long files **15x to 28x faster** without re-reading them), provides a drop-in OpenAI API server (`zllm serve`), and includes a standalone C engine (`zllm-run`) with its own `.zllm` single-file model format.
 
 ## Quick start
 
@@ -66,30 +66,30 @@ Measured on real hardware with `Qwen/Qwen2.5-1.5B-Instruct` (see [`docs/BENCHMAR
 
 | Workload | Baseline | zLLM | Improvement |
 | :--- | :--- | :--- | :--- |
-| **Document QA (Intel i5 laptop CPU)** | `llama.cpp` `Q4_K_M`: `5.03 s` | **`0.27 s`** | **18.4x faster** |
-| **Document QA (RTX 4050 6 GB GPU)** | `llama.cpp` CUDA: `7.82 s` | **`0.51 s`** | **15.5x faster** |
-| **Long doc from disk (Tesla T4 GPU)** | `PyTorch` `1.59 s` / `vLLM` cold `8.99 s` / FP16 disk `199 MiB` | **`0.215 s`** (`30 MiB`) | **6.6x smaller**, **7.4x+ faster** |
-| **Standalone C decode (Intel i5 CPU)** | `llama.cpp` `Q4_K_M`: `39.49 tok/s` (`1,065 MiB`) | **`49.31 tok/s`** (`775 MiB`) | **+24.9% faster, 290 MiB smaller** *(dense 3-bit)* |
-| **Standalone C + CUDA GPU (RTX 4050)** | `llama.cpp` CUDA `Q4_K_M`: `144.6 tok/s` (`1,065 MiB`) | **`151.1 tok/s`** (`771 MiB` VRAM) | **+4.5% faster, 294 MiB less VRAM** *(CUDA Graphs, zero SDK)* |
+| **Document QA (Intel i5 laptop CPU, 1.2K tok)** | `llama.cpp` `Q4_K_M`: `5.03 s` | **`0.27 s`** | **18.4x faster** |
+| **Document QA (RTX 4050 6 GB GPU, 3.9K tok)** | `llama.cpp` CUDA: `7.82 s` | **`0.51 s`** | **15.5x faster** |
+| **Long doc from disk (Tesla T4 GPU, 7.3K tok)** | `PyTorch` `1.59 s` / `vLLM` cold `8.99 s` / FP16 disk `199 MiB` | **`0.215 s`** (`30 MiB`) | **6.6x smaller**, **7.4x+ faster** |
+| **Standalone C decode (Intel i5 CPU, `H_128 + GPTQ bp3`)** | `llama.cpp` `Q4_K_M`: `39.49 tok/s` (`1,065 MiB`, `PPL 13.06`) | **`43.14 tok/s`** (`lm=512/pin=8192`) / **`44.31 tok/s`** (`lm=256/pin=4096`), `775 MiB`, **`PPL 14.04`** | **+9-12% faster, 290 MiB smaller** *(0-QAT, 6.8 min on RTX 4050)* |
+| **Standalone C + CUDA GPU (RTX 4050, `H_128 + GPTQ bp3`)** | `llama.cpp` CUDA `Q4_K_M`: `144.56 +/- 1.43 tok/s` (`1,065 MiB` VRAM) | **`144.27 +/- 0.81 tok/s`** (`lm=512/pin=8192`) / **`144.95 +/- 7.68 tok/s`** (`148.6` warm, `lm=256/pin=4096`), **`771.7 MiB` VRAM** | **Matches/beats `Q4_K_M` speed with 293 MiB less VRAM** *(CUDA Graphs, zero SDK)* |
 
 ## Standalone C + CUDA engine (`zllm-run`)
 
-`zLLM` includes a zero-dependency C11 + OpenMP + dynamic CUDA Driver API/NVRTC runtime (`build/zllm-run`, no Python, PyTorch, Visual Studio, or 4 GB CUDA Toolkit required) and a 64-byte aligned `.zllm` single-file format (`775.2 MiB` for `Qwen2.5-1.5B` with 3-plane Bit-Plane FFN, group-32 `INT4` Attention, `FP16` KV cache, embedded BPE tokenizer, `KVR2` SSD KV-page save/load, and `lm_head` Plane-0 screening):
+`zLLM` includes a zero-dependency C11 + OpenMP + dynamic CUDA Driver API/NVRTC runtime (`build/zllm-run`, no Python, PyTorch, Visual Studio, or 4 GB CUDA Toolkit required) and a 64-byte aligned `.zllm` single-file format (`775.2 MiB` for `Qwen2.5-1.5B` with SmoothQuant + Block-128 Hadamard `fwht_128` + 3-plane Bit-Plane FFN, group-32 `INT4` Attention, `FP16` KV cache, embedded BPE tokenizer, `KVR2` SSD KV-page save/load, and `lm_head` Plane-0 screening):
 
 ```bash
-# Download the ready-to-run 3-bit QAT checkpoint (775 MiB) from Hugging Face
-curl -L -o qwen2.5-1.5b.zllm https://huggingface.co/xabarquti/Qwen2.5-1.5B-Instruct-zLLM/resolve/main/qwen2.5-1.5b-qat-dense3-s3000.zllm
+# Download the ready-to-run zero-QAT 3-bit checkpoint (775 MiB, PPL 14.04) from Hugging Face
+curl -L -o qwen2.5-1.5b-h128-gptq-bp3.zllm https://huggingface.co/xabarquti/Qwen2.5-1.5B-Instruct-zLLM/resolve/main/qwen2.5-1.5b-h128-gptq-bp3.zllm
 
-# Run on CPU (AVX2 / AVX-512: 49.3 tok/s on i5 laptop)
-./build/zllm-run qwen2.5-1.5b.zllm -i --steps 64 --threads 8
-# Run natively on NVIDIA CUDA GPU (RTX 4050: 151.1 tok/s, 771 MiB VRAM)
-./build/zllm-run qwen2.5-1.5b.zllm --gpu --prompt "Explain what a CPU cache is in one sentence." --chat --steps 64
+# Run on CPU (AVX2 / AVX-512: 43-44 tok/s on i5 laptop, fwht_128 = 0.06 ms/tok)
+./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm -i --steps 128 --threads 8 --lm-tiles 512 --pin-tokens 8192
+# Run natively on NVIDIA CUDA GPU (RTX 4050: 144-149 tok/s tg64, 772 MiB VRAM)
+./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm --gpu --chat --steps 128 --lm-tiles 512 --pin-tokens 8192 --prompt "Explain what a CPU cache is in one sentence."
 # Pure-C SSD document KV memory (7.25 ms load, 28x faster than cold prefill)
-./build/zllm-run qwen2.5-1.5b.zllm --doc dossier.txt --save-kv dossier.kvr2
-./build/zllm-run qwen2.5-1.5b.zllm --load-kv dossier.kvr2 --prompt "Where is Project Aegis headquartered?"
+./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm --doc dossier.txt --save-kv dossier.kvr2
+./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm --load-kv dossier.kvr2 --prompt "Where is Project Aegis headquartered?"
 ```
 
-> **Note:** On an Intel Core i5-13420H + RTX 4050 laptop, `zllm-run` runs our 3,000-step QAT checkpoint (`xabarquti/Qwen2.5-1.5B-Instruct-zLLM`, `PPL 1,550 -> 24.20`, `RAG 66.7%`, `Math 50.0%`) at **`49.31 tok/s` on CPU** and **`151.06 tok/s` on CUDA GPU** (`771.1 MiB` VRAM, with CUDA Graphs), outperforming `llama.cpp Q4_K_M` on both CPU and GPU. Larger 3B/7B checkpoints are in training (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#7-a100-1000-step-dense-3-plane-qat--standalone-c-engine-zllm-run-v072)).
+> **Note:** Our zero-QAT `SmoothQuant + H_128 + GPTQ bp3` converter (`scripts/export_h128_gptq_bp3.py`) converts `Qwen2.5-1.5B-Instruct` on a single RTX 4050 6 GB laptop in **6.8 minutes** (`PPL 14.04` vs BF16 `12.35`, `llama.cpp Q4_K_M 13.06`, and our earlier 67-min A100 QAT checkpoint `24.43`), with `cos = 0.9998` CPU/GPU logits parity. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#8-zero-qat-smoothquant--block-128-hadamard-h_128--gptq-bp3-v082) for full tables and honest quality notes.
 
 ## Documentation
 
