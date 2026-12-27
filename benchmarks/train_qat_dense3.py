@@ -9,6 +9,7 @@ at steps 0 / 500 / 1000 / 1500, exports bit-exact `/content/qwen2.5-1.5b-qat-den
 natively with `build/zllm-run` right on the VM!
 """
 
+import argparse
 import gc
 import json
 import math
@@ -41,24 +42,33 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 
 MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
-OUT_DIR = Path("/content")
 DEVICE = torch.device("cuda:0")
 PROPS = torch.cuda.get_device_properties(0)
 VRAM_GIB = PROPS.total_memory / (1024**3)
 AMP_DTYPE = torch.bfloat16 if PROPS.major >= 8 else torch.float16
 
-TOTAL_STEPS = 1000
-EVAL_STEPS = {300, 600, 1000}
 MICRO_BS = 2 if VRAM_GIB >= 35.0 else 1
-GRAD_ACCUM = 4 if VRAM_GIB >= 35.0 else 8  # 4,096 tokens/step -> 4.10M tokens total
+GRAD_ACCUM = 4 if VRAM_GIB >= 35.0 else 8  # 4,096 tokens/step
 SEQ_LEN = 512
-LR_MAX = 3e-4
-LR_MIN = 2e-5
-WARMUP_STEPS = 50
+LR_MAX = 2.5e-4
+LR_MIN = 1.0e-5
+WARMUP_STEPS = 100
+
+_parser = argparse.ArgumentParser(description="zLLM A100 Dense 3-Plane Bit-Plane QAT")
+_parser.add_argument("--steps", type=int, default=3000, help="Total training steps (4096 tok/step)")
+_parser.add_argument("--out-dir", type=str, default="/content", help="Output directory (can be Google Drive path)")
+_parser.add_argument("--resume", type=str, default="", help="Optional path to qat_ckpt.pt to resume from")
+_ARGS, _ = _parser.parse_known_args()
+
+TOTAL_STEPS = _ARGS.steps
+OUT_DIR = Path(_ARGS.out_dir)
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+EVAL_STEPS = {s for s in (500, 1000, 1500, 2000, 2500, TOTAL_STEPS) if s <= TOTAL_STEPS}
+EVAL_STEPS.add(TOTAL_STEPS)
 
 print(
     f"[zLLM-A100-QAT] PyTorch {torch.__version__} | GPU: {PROPS.name} ({VRAM_GIB:.1f} GiB) | "
-    f"AMP: {AMP_DTYPE} | Steps: {TOTAL_STEPS} ({TOTAL_STEPS * MICRO_BS * GRAD_ACCUM * SEQ_LEN / 1e6:.2f}M tok)",
+    f"AMP: {AMP_DTYPE} | Steps: {TOTAL_STEPS} ({TOTAL_STEPS * MICRO_BS * GRAD_ACCUM * SEQ_LEN / 1e6:.2f}M tok) | Out: {OUT_DIR}",
     flush=True,
 )
 
@@ -203,10 +213,11 @@ def export_qat_model_to_zllm(model: nn.Module, tokenizer: AutoTokenizer, out_pat
             continue
         if compact_cfg["tie_word_embeddings"] and name == "lm_head.weight" and lm_head_t is not None:
             continue
-        if name.endswith(".weight") and tensor.ndim == 2 and (
-            any(tag in name for tag in (".self_attn.q_proj.", ".self_attn.k_proj.", ".self_attn.v_proj.", ".self_attn.o_proj."))
-            or name in ("model.embed_tokens.weight", "lm_head.weight")
+        if name.endswith(".weight") and tensor.ndim == 2 and any(
+            tag in name for tag in (".self_attn.q_proj.", ".self_attn.k_proj.", ".self_attn.v_proj.", ".self_attn.o_proj.")
         ):
+            writer.add_int4_g32_linear(name[: -len(".weight")], tensor)
+        elif name in ("model.embed_tokens.weight", "lm_head.weight") and tensor.ndim == 2:
             writer.add_int8_rowwise_linear(name[: -len(".weight")], tensor)
         else:
             t_dtype = "fp32" if "norm" in name else "fp16"
@@ -301,11 +312,24 @@ def main() -> None:
     results["checkpoints"]["step_0_ptq"] = {"wikitext2_ppl": ptq_ppl}
     print(f"[Baseline] Teacher BF16 PPL={t_ppl} | 0-step PTQ PPL={ptq_ppl}", flush=True)
 
+    start_step = 1
+    if _ARGS.resume and Path(_ARGS.resume).exists():
+        ckpt = torch.load(_ARGS.resume, map_location=DEVICE)
+        for name, mod in student.named_modules():
+            if isinstance(mod, BitPlaneLinear) and name in ckpt["bp_state"]:
+                mod.weight.data.copy_(ckpt["bp_state"][name]["weight"].to(DEVICE))
+                if mod.scale is not None and "scale" in ckpt["bp_state"][name]:
+                    mod.scale.data.copy_(ckpt["bp_state"][name]["scale"].to(DEVICE))
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        start_step = int(ckpt.get("step", 0)) + 1
+        print(f"[zLLM-QAT] Resumed from {_ARGS.resume} at step {start_step}/{TOTAL_STEPS}", flush=True)
+
     stream = make_fineweb_stream(tokenizer, MICRO_BS, SEQ_LEN)
     T = 2.0
     t_train0 = time.perf_counter()
 
-    for step in range(1, TOTAL_STEPS + 1):
+    for step in range(start_step, TOTAL_STEPS + 1):
         student.train()
         lr = lr_for_step(step)
         for pg in optimizer.param_groups:
@@ -353,8 +377,19 @@ def main() -> None:
             )
             (OUT_DIR / "qat_a100_results.json").write_text(json.dumps(results, indent=2))
 
-            if step in (600, TOTAL_STEPS):
-                zllm_out = OUT_DIR / "qwen2.5-1.5b-qat-dense3.zllm"
+            if step % 1000 == 0 or step == TOTAL_STEPS:
+                # Save resumable FFN checkpoint so compute is never lost
+                bp_state = {}
+                for name, mod in student.named_modules():
+                    if isinstance(mod, BitPlaneLinear):
+                        entry = {"weight": mod.weight.detach().cpu().half()}
+                        if mod.scale is not None:
+                            entry["scale"] = mod.scale.detach().cpu().half()
+                        bp_state[name] = entry
+                ckpt_path = OUT_DIR / "qat_ckpt_latest.pt"
+                torch.save({"step": step, "bp_state": bp_state, "optimizer": optimizer.state_dict()}, ckpt_path)
+
+                zllm_out = OUT_DIR / f"qwen2.5-1.5b-qat-dense3-s{step}.zllm"
                 exp_info = export_qat_model_to_zllm(student, tokenizer, zllm_out)
                 results["exported_zllm"] = {
                     "step": step,
@@ -364,7 +399,7 @@ def main() -> None:
                 }
                 (OUT_DIR / "qat_a100_results.json").write_text(json.dumps(results, indent=2))
                 print(
-                    f"  >>> [Export Step {step}] Wrote {zllm_out} ({results['exported_zllm']['file_mib']} MiB)",
+                    f"  >>> [Export Step {step}] Wrote {zllm_out} ({results['exported_zllm']['file_mib']} MiB) + {ckpt_path}",
                     flush=True,
                 )
 
@@ -374,7 +409,7 @@ def main() -> None:
     c_out = subprocess.check_output(
         [
             "/tmp/zllm/build/zllm-run",
-            str(OUT_DIR / "qwen2.5-1.5b-qat-dense3.zllm"),
+            str(OUT_DIR / f"qwen2.5-1.5b-qat-dense3-s{TOTAL_STEPS}.zllm"),
             "--prompt",
             "What is the capital of France?",
             "--chat",
