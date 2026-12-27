@@ -28,6 +28,8 @@ N_SINKS = 4         # Preserve first 4 attention-sink tokens in exact BF16
 
 MAGIC_C1 = b"KVC1"
 MAGIC_C2 = b"KVC2"
+MAGIC_C2_RAW = b"KVR2"
+MAGIC_C2_LZ4 = b"KVL2"
 HEADER_FMT = "<4sIIIIII"  # magic, L, H, S, D, n_sinks, payload_len
 HEADER_SZ = struct.calcsize(HEADER_FMT)
 
@@ -243,15 +245,40 @@ def decode_kv_c1(aligned_bytes: bytes) -> Tuple[object, int]:
     return build_dynamic_cache(K, V), S
 
 
+def _decompress_c2_payload(
+    magic: bytes,
+    aligned_bytes: bytes,
+    payload_len: int,
+    zstd: NativeZstd | None = None,
+) -> bytes | memoryview:
+    raw_slice = memoryview(aligned_bytes)[HEADER_SZ : HEADER_SZ + payload_len]
+    if magic == MAGIC_C2_RAW:
+        return raw_slice
+    if magic == MAGIC_C2:
+        if zstd is None:
+            zstd = NativeZstd(level=3)
+        return zstd.decompress(bytes(raw_slice))
+    if magic == MAGIC_C2_LZ4:
+        import lz4.frame  # type: ignore[import-not-found]
+        return lz4.frame.decompress(raw_slice)
+    raise ValueError(f"Expected magic KVC2/KVR2/KVL2, got {magic!r}")
+
+
 def encode_kv_c2(
     K: torch.Tensor,
     V: torch.Tensor,
     zstd: NativeZstd | None = None,
     n_sinks: int = N_SINKS,
+    compression: str = "zstd",
 ) -> Tuple[bytes, int]:
-    """Encode KV tensors as C2 (default): KIVI per-channel INT4 Keys + INT4 Values + BF16 sinks + zstd."""
-    if zstd is None:
-        zstd = NativeZstd(level=3)
+    """Encode KV tensors as C2: KIVI per-channel INT4 Keys + INT4 Values + BF16 sinks.
+
+    `compression`:
+      - `"zstd"` (default, magic `KVC2`): highest compression (~6.6x smaller than FP16).
+      - `"raw"` / `"none"` (magic `KVR2`): zero CPU decompression (`0.0 ms`, ~3.9x smaller than FP16),
+        ideal for fast NVMe + Ampere/Hopper GPUs where single-threaded CPU zstd is the bottleneck.
+      - `"lz4"` (magic `KVL2`): fast LZ4 frame compression (requires `lz4` package).
+    """
     L, H, S, D = K.shape
     k_sinks_b = K[:, :, :n_sinks, :].contiguous().view(torch.uint16).numpy().tobytes()
     v_sinks_b = V[:, :, :n_sinks, :].contiguous().view(torch.uint16).numpy().tobytes()
@@ -267,9 +294,25 @@ def encode_kv_c2(
 
     v_packed, v_sc, v_min = _pack_v_asym_int4(V[:, :, n_sinks:, :])
     uncomp_payload = k_sinks_b + v_sinks_b + k_packed + k_sc_b + k_min_b + v_packed + v_sc + v_min
-    comp_payload = zstd.compress(uncomp_payload)
-    header = struct.pack(HEADER_FMT, MAGIC_C2, L, H, S, D, n_sinks, len(comp_payload))
-    raw = header + comp_payload
+
+    comp = compression.lower()
+    if comp in ("raw", "none"):
+        magic = MAGIC_C2_RAW
+        out_payload = uncomp_payload
+    elif comp == "lz4":
+        import lz4.frame  # type: ignore[import-not-found]
+        magic = MAGIC_C2_LZ4
+        out_payload = lz4.frame.compress(uncomp_payload, compression_level=0)
+    elif comp == "zstd":
+        if zstd is None:
+            zstd = NativeZstd(level=3)
+        magic = MAGIC_C2
+        out_payload = zstd.compress(uncomp_payload)
+    else:
+        raise ValueError(f"Unsupported C2 compression mode: {compression!r} (expected 'zstd', 'raw', or 'lz4')")
+
+    header = struct.pack(HEADER_FMT, magic, L, H, S, D, n_sinks, len(out_payload))
+    raw = header + out_payload
     aligned_len = align_up(len(raw), PAGE_ALIGN)
     return raw + b"\x00" * (aligned_len - len(raw)), len(raw)
 
@@ -277,14 +320,10 @@ def encode_kv_c2(
 def decode_kv_c2_tensors(
     aligned_bytes: bytes, zstd: NativeZstd | None = None
 ) -> Tuple[torch.Tensor, torch.Tensor, int]:
-    """Decode a 64 KiB-aligned C2 page back into [L, H, S, D] BF16 (K, V) tensors and seq_len."""
-    if zstd is None:
-        zstd = NativeZstd(level=3)
+    """Decode a 64 KiB-aligned C2 page (`KVC2`/`KVR2`/`KVL2`) back into [L, H, S, D] BF16 (K, V) tensors."""
     magic, L, H, S, D, n_sinks, comp_len = struct.unpack_from(HEADER_FMT, aligned_bytes, 0)
-    if magic != MAGIC_C2:
-        raise ValueError(f"Expected magic {MAGIC_C2!r}, got {magic!r}")
     S_body = S - n_sinks
-    payload = zstd.decompress(aligned_bytes[HEADER_SZ : HEADER_SZ + comp_len])
+    payload = _decompress_c2_payload(magic, aligned_bytes, comp_len, zstd=zstd)
     off = 0
 
     sink_nbytes = L * H * n_sinks * D * 2
@@ -354,16 +393,12 @@ def decode_kv_c2_tensors_device(
     """
     import warnings
 
-    if zstd is None:
-        zstd = NativeZstd(level=3)
     dev = torch.device(device)
     out_dtype = dtype if dtype is not None else torch.bfloat16
 
     magic, L, H, S, D, n_sinks, comp_len = struct.unpack_from(HEADER_FMT, aligned_bytes, 0)
-    if magic != MAGIC_C2:
-        raise ValueError(f"Expected magic {MAGIC_C2!r}, got {magic!r}")
     S_body = S - n_sinks
-    payload = zstd.decompress(aligned_bytes[HEADER_SZ : HEADER_SZ + comp_len])
+    payload = _decompress_c2_payload(magic, aligned_bytes, comp_len, zstd=zstd)
 
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="The given buffer is not writable")

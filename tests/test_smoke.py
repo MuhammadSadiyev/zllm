@@ -205,19 +205,24 @@ def test_qat_bitplane_linear_forward_backward_and_pack() -> None:
 
 
 def test_kv_codec_c2_device_parity() -> None:
-    from zllm.kv_codec import decode_kv_c2_tensors_device
+    from zllm.kv_codec import MAGIC_C2_RAW, decode_kv_c2_tensors_device
 
     torch.manual_seed(11)
     K = torch.randn((2, 2, 48, 128), dtype=torch.bfloat16)
     V = torch.randn((2, 2, 48, 128), dtype=torch.bfloat16)
     zstd = NativeZstd(level=3)
-    page, _ = encode_kv_c2(K, V, zstd=zstd)
+    page, _ = encode_kv_c2(K, V, zstd=zstd, compression="zstd")
+    page_raw, _ = encode_kv_c2(K, V, compression="raw")
+    assert page_raw[:4] == MAGIC_C2_RAW
 
     K_cpu, V_cpu, S_cpu = decode_kv_c2_tensors(page, zstd=zstd)
     K_dev, V_dev, S_dev = decode_kv_c2_tensors_device(page, device="cpu", dtype=torch.bfloat16, zstd=zstd)
-    assert S_dev == S_cpu
+    K_raw, V_raw, S_raw = decode_kv_c2_tensors_device(page_raw, device="cpu", dtype=torch.bfloat16)
+    assert S_dev == S_cpu == S_raw
     assert float((K_cpu - K_dev).abs().max().item()) == 0.0
     assert float((V_cpu - V_dev).abs().max().item()) == 0.0
+    assert float((K_cpu - K_raw).abs().max().item()) == 0.0
+    assert float((V_cpu - V_raw).abs().max().item()) == 0.0
 
 
 def test_openai_server_endpoints_and_sse_stream() -> None:

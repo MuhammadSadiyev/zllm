@@ -188,6 +188,7 @@ def run_phase1_zllm(model_id: str) -> Dict[str, Any]:
         HEADER_FMT,
         HEADER_SZ,
         MAGIC_C2,
+        MAGIC_C2_RAW,
         PAGE_ALIGN,
         NativeZstd,
         align_up,
@@ -206,12 +207,15 @@ def run_phase1_zllm(model_id: str) -> Dict[str, Any]:
         aligned_bytes: bytes, out_dtype: torch.dtype = torch.float16
     ) -> Tuple[Any, int, float, float]:
         magic, L, H, S, D, n_sinks, comp_len = struct.unpack_from(HEADER_FMT, aligned_bytes, 0)
-        if magic != MAGIC_C2:
-            raise ValueError(f"Expected {MAGIC_C2!r}, got {magic!r}")
+        if magic not in (MAGIC_C2, MAGIC_C2_RAW):
+            raise ValueError(f"Expected {MAGIC_C2!r} or {MAGIC_C2_RAW!r}, got {magic!r}")
         S_body = S - n_sinks
 
         t_z0 = time.perf_counter()
-        payload = zstd.decompress(aligned_bytes[HEADER_SZ : HEADER_SZ + comp_len])
+        if magic == MAGIC_C2_RAW:
+            payload = memoryview(aligned_bytes)[HEADER_SZ : HEADER_SZ + comp_len]
+        else:
+            payload = zstd.decompress(aligned_bytes[HEADER_SZ : HEADER_SZ + comp_len])
         decomp_ms = (time.perf_counter() - t_z0) * 1000.0
 
         torch.cuda.synchronize()
@@ -306,15 +310,17 @@ def run_phase1_zllm(model_id: str) -> Dict[str, Any]:
         docs = build_doc_prompts(ctx_label, n_para)
         pt_cold_ttfts, pt_cold_hits = [], 0
         c2_disk_ms, c2_zstd_ms, c2_h2d_deq_ms, c2_query_ms, c2_ttfts, c2_hits = [], [], [], [], [], 0
+        raw2_disk_ms, raw2_h2d_deq_ms, raw2_query_ms, raw2_ttfts, raw2_hits = [], [], [], [], 0
         fp16_disk_ms, fp16_h2d_ms, fp16_query_ms, fp16_ttfts, fp16_hits = [], [], [], [], 0
-        c2_mib_list, fp16_mib_list, prefix_tok_lens = [], [], []
+        c2_mib_list, raw2_mib_list, fp16_mib_list, prefix_tok_lens = [], [], [], []
 
         with tempfile.TemporaryDirectory() as tmpdir, torch.no_grad():
             c2_path = Path(tmpdir) / "pages_c2.kvpage"
+            raw2_path = Path(tmpdir) / "pages_c2_raw.kvpage"
             fp16_path = Path(tmpdir) / "pages_fp16.kvpage"
             shapes_meta: Dict[str, Tuple[int, int, int, int]] = {}
 
-            with ODirectPageWriter(c2_path) as c2_w, ODirectPageWriter(fp16_path) as fp16_w:
+            with ODirectPageWriter(c2_path) as c2_w, ODirectPageWriter(raw2_path) as raw2_w, ODirectPageWriter(fp16_path) as fp16_w:
                 for doc in docs:
                     pref_ids = tokenizer(doc["prefix"], return_tensors="pt")["input_ids"].to(device)
                     full_ids = tokenizer(doc["prefix"] + doc["query_a"], return_tensors="pt")["input_ids"].to(device)
@@ -340,10 +346,16 @@ def run_phase1_zllm(model_id: str) -> Dict[str, Any]:
                     torch.cuda.empty_cache()
 
                     c2_page, c2_raw = encode_kv_c2(
-                        K_pref_fp16.to(torch.bfloat16), V_pref_fp16.to(torch.bfloat16), zstd=zstd
+                        K_pref_fp16.to(torch.bfloat16), V_pref_fp16.to(torch.bfloat16), zstd=zstd, compression="zstd"
                     )
                     c2_w.write_page(doc["id"], c2_page, raw_len=c2_raw)
                     c2_mib_list.append(len(c2_page) / (1024.0 * 1024.0))
+
+                    raw2_page, raw2_len = encode_kv_c2(
+                        K_pref_fp16.to(torch.bfloat16), V_pref_fp16.to(torch.bfloat16), compression="raw"
+                    )
+                    raw2_w.write_page(doc["id"], raw2_page, raw_len=raw2_len)
+                    raw2_mib_list.append(len(raw2_page) / (1024.0 * 1024.0))
 
                     if not parity_verified:
                         K_cpu, V_cpu, _ = decode_kv_c2_tensors(c2_page, zstd=zstd)
@@ -387,6 +399,32 @@ def run_phase1_zllm(model_id: str) -> Dict[str, Any]:
                     c2_h2d_deq_ms.append(g_ms)
                     c2_query_ms.append(q_ms)
                     c2_ttfts.append(d_ms + z_ms + g_ms + q_ms)
+                    del pkv, out_q
+                    torch.cuda.empty_cache()
+
+            max_raw2 = max(v["aligned_len"] for v in raw2_w.index.values()) + PAGE_ALIGN
+            with ODirectPageReader(raw2_path, max_read_bytes=max_raw2) as raw2_r:
+                for doc in docs:
+                    entry = raw2_w.index[doc["id"]]
+                    q_ids = tokenizer(doc["query_a"], return_tensors="pt")["input_ids"].to(device)
+                    t_d0 = time.perf_counter()
+                    aligned = raw2_r.pread_aligned(entry["offset"], entry["aligned_len"])
+                    d_ms = (time.perf_counter() - t_d0) * 1000.0
+                    pkv, L_pref, _z_ms, g_ms = decode_kv_c2_gpu(aligned, out_dtype=torch.float16)
+                    pos_ids = torch.arange(L_pref, L_pref + q_ids.shape[1], device=device, dtype=torch.long).unsqueeze(0)
+                    torch.cuda.synchronize()
+                    t_q0 = time.perf_counter()
+                    out_q = model(input_ids=q_ids, position_ids=pos_ids, past_key_values=pkv, use_cache=True)
+                    first_tok = out_q.logits[:, -1:, :].argmax(dim=-1)
+                    torch.cuda.synchronize()
+                    q_ms = (time.perf_counter() - t_q0) * 1000.0
+                    pred = greedy_generate(model, tokenizer, first_tok, out_q.past_key_values, L_pref + int(q_ids.shape[1]))
+                    if doc["ans_a"] in pred.lower():
+                        raw2_hits += 1
+                    raw2_disk_ms.append(d_ms)
+                    raw2_h2d_deq_ms.append(g_ms)
+                    raw2_query_ms.append(q_ms)
+                    raw2_ttfts.append(d_ms + g_ms + q_ms)
                     del pkv, out_q
                     torch.cuda.empty_cache()
 
@@ -449,6 +487,14 @@ def run_phase1_zllm(model_id: str) -> Dict[str, Any]:
                 "gpu_query": round(float(np.median(c2_query_ms)), 1),
             },
             "zllm_c2_acc": f"{c2_hits}/{len(docs)}",
+            "zllm_c2_raw_mib": round(float(np.mean(raw2_mib_list)), 2),
+            "zllm_c2_raw_gpu_ttft_p50_ms": round(float(np.median(raw2_ttfts)), 1),
+            "zllm_c2_raw_gpu_breakdown_ms": {
+                "disk_read": round(float(np.median(raw2_disk_ms)), 1),
+                "h2d_gpu_deq": round(float(np.median(raw2_h2d_deq_ms)), 1),
+                "gpu_query": round(float(np.median(raw2_query_ms)), 1),
+            },
+            "zllm_c2_raw_acc": f"{raw2_hits}/{len(docs)}",
         }
 
     del model

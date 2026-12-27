@@ -280,7 +280,9 @@ def cmd_index(args: argparse.Namespace) -> int:
                 t0 = time.perf_counter()
                 out = model(input_ids=pref_ids, use_cache=True)
                 K, V = extract_kv_tensors(out.past_key_values)
-                c2_page, raw_len = encode_kv_c2(K, V, zstd=zstd)
+                c2_page, raw_len = encode_kv_c2(
+                    K, V, zstd=zstd, compression=getattr(args, "kv_compression", "zstd")
+                )
                 off, alen = writer.write_page(doc_id, c2_page, raw_len=raw_len)
                 dt = time.perf_counter() - t0
 
@@ -580,6 +582,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--ctv", default="q4_0", help="KV cache Value type for llama-server (e.g. q4_0, q8_0, f16)")
     p_idx.add_argument("--max-chars", type=int, default=4000, help="Max characters per document (0 = unlimited)")
     p_idx.add_argument("--max-cache-gb", type=float, default=0.0, help="Max KV-page cache size in GiB via LRU eviction (0 = unlimited)")
+    p_idx.add_argument(
+        "--kv-compression",
+        choices=["zstd", "raw", "lz4"],
+        default="zstd",
+        help="C2 KV-page payload compression: zstd (max density ~6.6x), raw (0 ms CPU decomp ~3.9x, fastest on A100/NVMe), or lz4",
+    )
     p_idx.set_defaults(func=cmd_index)
 
     p_ask = sub.add_parser("ask", help="Query a precomputed zLLM KV-page index")
