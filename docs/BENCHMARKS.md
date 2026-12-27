@@ -136,3 +136,19 @@ Apples-to-apples comparison on the same **NVIDIA Tesla T4** (`14.56 GiB` VRAM, L
 ### `7,292`-Token Breakdown & Hardware Caveat
 - **Disk paging latency (`7,292` tokens):** Raw FP16 `O_DIRECT` read took **`239.1 ms`** (`199.38 MiB`) + `50.1 ms` H2D + `49.8 ms` GPU query = **`339.6 ms`**. `zLLM` C2 took **`16.4 ms`** `O_DIRECT` read (`30.02 MiB`, **14.6× faster disk I/O**) + `109.5 ms` CPU `libzstd` + `29.7 ms` H2D & GPU INT4 dequant + `51.1 ms` GPU query = **`215.0 ms`** (**1.58× faster** than raw FP16 disk paging while using **6.64× less storage**).
 - **`sm_75` Attention Caveat:** On Tesla T4 (`sm_75`), `vLLM 0.36.0` disables FlashAttention-2 (`sm_80+` only) and falls back to `TRITON_ATTN`, making `vLLM` cold prefill slower than PyTorch SDPA (`8.99 s` vs. `1.59 s` at `7.3k`). On Ampere+ GPUs (`L4`/`A100`/`RTX 40xx`), `vLLM` cold prefill will be closer to or faster than PyTorch SDPA, so the conservative cold-prefill speedup reference is **2.69×–7.41×** (vs. PyTorch SDPA) alongside **5.62×–41.81×** vs. `vLLM 0.36.0` on T4.
+
+---
+
+## 6. 3-Plane Bit-Plane FFN QAT Pilot (`Qwen/Qwen2.5-1.5B-Instruct`, 2× Tesla T4)
+
+First end-to-end Quantization-Aware Training (QAT) pilot using `python/zllm/qat.py` (`BitPlaneLinear`, exact 3-plane dyadic levels `{-7, -5, -3, -1, +1, +3, +5, +7} * scale`, `3.125 bits/weight`) with frozen FP16 Teacher KL-divergence distillation (`KL(T=2.0) + 0.2 * CE`) on streaming `HuggingFaceFW/fineweb-edu` and held-out `Salesforce/wikitext` (`wikitext-2-raw-v1` test, 32,768 tokens) + 3-dossier RAG QA (`275.5 min` total on 2× NVIDIA Tesla T4):
+
+| Stage | Steps | WikiText-2 PPL (↓) | RAG Factual QA | Training Loss | Notes |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **FP16 Teacher Baseline** | 0 | **12.33** | 66.7% (2/3)* | — | *3rd answer was `"$275 million"` vs substring `"275m"` |
+| **0-step PTQ (Dense 3-Plane)** | 0 | 1,583.48 | 0.0% (0/3) | — | Uncalibrated 3-bit collapses to gibberish |
+| **0-step PTQ (Sparse Top-25%)** | 0 | 1,911,518.96 | 0.0% (0/3) | — | Uncalibrated 2-phase sparse collapses |
+| **Phase 1 QAT — Dense 3-Plane (`keep=1.0`)** | **250** | **44.36** (**35.7× ↓**) | **66.7% (2/3)** | `9.93 -> 1.94` | Restores fluent English + exact RAG (`"Sendai"`, `"Dr. Kenji Sato"`) in ~1M tokens |
+| **Phase 2 QAT — Sparse Top-25% (`keep=0.25`)** | 350 | 197.79 (**9,664× ↓**) | 0.0% (0/3) | `8.77 -> 3.28` | Restores grammatical prose; needs larger token budget (50M–500M tok) for full factual accuracy |
+
+> **Key Takeaway:** Dense 3-plane Bit-Plane FFN recovers rapidly (`1,583 -> 44.36` PPL and `2/3` exact RAG match after just 250 steps / ~1M tokens, with loss still steeply decreasing). Scaling Dense 3-plane QAT to 700+ steps (and 50M–500M tokens on grant GPUs for 25% tile-sparse) is the direct path to matching FP16/Q4_K_M quality inside our 318 KB `build/zllm-run` engine (`40.96 tok/s` CPU decode on Intel i5-13420H).
