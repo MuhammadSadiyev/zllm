@@ -319,8 +319,8 @@ def main() -> None:
                 t_logits = teacher(input_ids=ids, use_cache=False).logits
             with torch.amp.autocast("cuda", dtype=AMP_DTYPE):
                 s_logits = student(input_ids=ids, use_cache=False).logits
-                s_logp = F.log_softmax(s_logits[:, :-1, :].float() / T, dim=-1)
-                t_prob = F.softmax(t_logits[:, :-1, :].float() / T, dim=-1)
+                s_logp = F.log_softmax(s_logits[:, :-1, :].float() / T, dim=-1).reshape(-1, s_logits.size(-1))
+                t_prob = F.softmax(t_logits[:, :-1, :].float() / T, dim=-1).reshape(-1, t_logits.size(-1))
                 kl = F.kl_div(s_logp, t_prob, reduction="batchmean") * (T * T)
                 ce = F.cross_entropy(
                     s_logits[:, :-1, :].float().reshape(-1, s_logits.size(-1)),
