@@ -339,3 +339,45 @@ def test_rope_shift_group_identity_and_multi_doc_compose() -> None:
     top2 = route_top_k_docs("Compare Project Aegis and Project Borealis budgets", tfidf, top_k=2)
     assert len(top2) == 2
     assert {top2[0][0], top2[1][0]} == {"aegis.txt", "borealis.txt"}
+
+
+def test_zllm_v1_binary_format_and_mmap_roundtrip(tmp_path: Path) -> None:
+    from zllm.zllm_format import ZLLMReader, convert_state_dict_to_zllm
+
+    torch.manual_seed(23)
+    sd = {
+        "model.embed_tokens.weight": torch.randn((512, 128), dtype=torch.float16),
+        "model.layers.0.input_layernorm.weight": torch.ones((128,), dtype=torch.float32),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn((128, 128), dtype=torch.float16),
+        "model.layers.0.self_attn.k_proj.weight": torch.randn((64, 128), dtype=torch.float16),
+        "model.layers.0.self_attn.v_proj.weight": torch.randn((64, 128), dtype=torch.float16),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn((128, 128), dtype=torch.float16),
+        "model.layers.0.mlp.gate_proj.weight": torch.randn((256, 128), dtype=torch.float16),
+        "model.layers.0.mlp.up_proj.weight": torch.randn((256, 128), dtype=torch.float16),
+        "model.layers.0.mlp.down_proj.weight": torch.randn((128, 256), dtype=torch.float16),
+        "model.norm.weight": torch.ones((128,), dtype=torch.float32),
+    }
+    tok_json = b'{"version":"1.0","model":{"type":"BPE"}}'
+    out_file = tmp_path / "tiny_qwen.zllm"
+    res = convert_state_dict_to_zllm(
+        state_dict=sd,
+        config={"vocab_size": 512, "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 1},
+        out_path=out_file,
+        model_id="tiny-test",
+        attn_dtype="int8",
+        tokenizer_json_bytes=tok_json,
+    )
+    assert out_file.exists() and res["compression_ratio_x"] > 1.5
+    assert res["tensor_counts"]["ffn_bp3"] == 3
+    assert res["tensor_counts"]["attn"] == 4
+
+    with ZLLMReader(out_file) as reader:
+        info = reader.summary()
+        assert info["format"] == "zllm-v1"
+        assert info["all_64b_aligned"] is True
+        assert info["has_embedded_tokenizer"] is True
+        assert reader.get_tokenizer_json() == tok_json.decode("utf-8")
+        # Check exact 3-plane packed byte length for gate_proj (256x128 -> 16 tiles x 1 group)
+        mv = reader.get_tensor_memoryview("model.layers.0.mlp.gate_proj.plane0")
+        assert len(mv) == 16 * 1 * 256
+        mv.release()

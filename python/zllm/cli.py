@@ -536,6 +536,30 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_convert(args: argparse.Namespace) -> int:
+    from .zllm_format import convert_hf_to_zllm
+
+    print(f"[zllm] Converting {args.model} -> {args.out} (FFN: 3-plane bit-plane, Attn: {args.attn_dtype})...")
+    res = convert_hf_to_zllm(args.model, args.out, attn_dtype=args.attn_dtype)
+    print(
+        f"[zllm] Wrote {res['path']} ({res['out_zllm_mib']:.2f} MiB vs {res['orig_fp16_mib']:.2f} MiB FP16, "
+        f"{res['compression_ratio_x']:.2f}x smaller, {res['n_tensors']} tensors) in {res['elapsed_sec']:.1f}s"
+    )
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    from .zllm_format import ZLLMReader
+
+    t0 = time.perf_counter()
+    with ZLLMReader(args.model_file) as reader:
+        info = reader.summary()
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    info["mmap_open_ms"] = round(dt_ms, 3)
+    print(json.dumps(info, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zllm", description="zLLM — CPU, GPU & NVMe local LLM acceleration CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -585,6 +609,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--ctx-size", type=int, default=4096, help="Context size for llama-server")
     p_srv.add_argument("--top-k", type=int, default=1, help="Default top-k KV pages to compose per query (pytorch backend)")
     p_srv.set_defaults(func=cmd_serve)
+
+    p_conv = sub.add_parser("convert", help="Convert a Hugging Face model into a single 64B-aligned .zllm v1 binary")
+    p_conv.add_argument("model", help="Hugging Face model ID or local directory")
+    p_conv.add_argument("--out", required=True, help="Output .zllm file path")
+    p_conv.add_argument("--attn-dtype", choices=["int8", "fp16"], default="int8", help="Attention weight quantization")
+    p_conv.set_defaults(func=cmd_convert)
+
+    p_insp = sub.add_parser("inspect", help="Inspect a .zllm binary model via zero-copy mmap")
+    p_insp.add_argument("model_file", help="Path to .zllm model file")
+    p_insp.set_defaults(func=cmd_inspect)
     return parser
 
 

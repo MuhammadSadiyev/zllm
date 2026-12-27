@@ -20,8 +20,16 @@ from .kv_compose import (
     compose_kv_pages_to_cache,
 )
 from .nvme_store import ODirectPageReader, ODirectPageWriter
+from .zllm_format import (
+    ZLLM_ALIGN,
+    ZLLM_MAGIC,
+    ZLLMReader,
+    ZLLMWriter,
+    convert_hf_to_zllm,
+    convert_state_dict_to_zllm,
+)
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -42,4 +50,10 @@ __all__ = [
     "compose_kv_pages_to_cache",
     "ODirectPageReader",
     "ODirectPageWriter",
+    "ZLLM_MAGIC",
+    "ZLLM_ALIGN",
+    "ZLLMWriter",
+    "ZLLMReader",
+    "convert_state_dict_to_zllm",
+    "convert_hf_to_zllm",
 ]

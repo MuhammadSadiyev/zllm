@@ -104,13 +104,17 @@ zllm serve ./idx --ngl 99 --port 8000
 
 # 3. Multi-document (k > 1) RoPE-shifted KV composition (PyTorch CPU/GPU)
 zllm ask ./idx "Compare Project Aegis and Project Borealis." --top-k 2
+
+# 4. Export any Hugging Face model into a single 64B-aligned .zllm binary (mmap-ready)
+zllm convert Qwen/Qwen2.5-1.5B-Instruct --out qwen2.5-1.5b.zllm
+zllm inspect qwen2.5-1.5b.zllm
 ```
 
 ---
 
-## Current Limitations & Roadmap (`v0.4` → `v1.0`)
+## Current Limitations & Roadmap (`v0.5` → `v1.0`)
 
-`zLLM` is a **modular systems and kernel engine** with a working `zllm index` / `zllm ask` / `zllm serve` CLI (`pytorch` + `llama-cpp` CPU/GPU backends, OpenAI-compatible HTTP API, and multi-document `k > 1` RoPE-shifted KV composition), not yet a monolithic standalone C++ replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
+`zLLM` is a **modular systems and kernel engine** with a working `zllm index` / `zllm ask` / `zllm serve` / `zllm convert` / `zllm inspect` CLI (`pytorch` + `llama-cpp` CPU/GPU backends, OpenAI-compatible HTTP API, `k > 1` RoPE-shifted KV composition, and the 64B-aligned `.zllm` v1 binary model format), progressing toward a standalone zero-dependency C/C++ runtime (`v0.8` -> `v1.0`). Specific caveats measured in our benchmarks:
 
 - **`lm_head` Screening Tail Distribution (`D_KL`):** Base `M = 512` Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) with mean Top-50 `D_KL = 0.0926`. Enabling the **pinned top-8,192 BPE hot-token cache** (`--pin-tokens 8192`) cuts mean Top-50 `D_KL` to **`0.0436`** (`< 0.05`) with **99.50% Top-1 / 98.70% Top-5** (BF16 Stage-2) while still skipping **85.63% DRAM** (`67.08 MB`, `INT8 W8A16`).
 - **Multi-Document (`k > 1`) KV Composition (`v0.4`):** `zllm.kv_compose` composes multiple independently precomputed C2 pages in `< 1 ms` using exact abelian RoPE shifting (`R(delta) @ R(p) = R(p + delta)`) while preserving page 0's 4 BF16 attention sinks and stripping duplicate system prefixes. Selective CacheBlend boundary recomputation for tightly cross-dependent chunks and `llama.cpp` multi-slot composition are next on the roadmap.

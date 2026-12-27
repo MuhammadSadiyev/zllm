@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zllm"
-version = "0.4.0"
+version = "0.5.0"
 description = "Hardware-native CPU + NVMe acceleration primitives for local LLM inference and RAG."
 readme = "README.md"
 license = {text = "Apache-2.0"}
