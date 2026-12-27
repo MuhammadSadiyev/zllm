@@ -118,3 +118,21 @@ Same `Qwen/Qwen2.5-1.5B-Instruct` (`Q4_K_M`, `-ctk q8_0 -ctv q4_0 --flash-attn o
 | :--- | ---: | ---: | ---: | ---: | :---: |
 | `1,147` tokens | `2,756.5 ms` (`2.76 s`) | **`210.5 ms`** (`70.0 ms` zstd + `40.9 ms` restore + `99.6 ms` query) | **13.09×** | `11.56 MiB` | `"Sendai"` |
 | `3,907` tokens | `7,818.7 ms` (`7.82 s`) | **`506.1 ms`** (`340.7 ms` zstd + `81.4 ms` restore + `84.0 ms` query) | **15.45×** | `37.88 MiB` | `"Sendai"` |
+
+---
+
+## 5. `vLLM 0.36.0` vs. `zLLM` C2 on Linux CUDA (`NVIDIA Tesla T4`, `O_DIRECT`)
+
+Apples-to-apples comparison on the same **NVIDIA Tesla T4** (`14.56 GiB` VRAM, Linux `O_DIRECT` verified `true`) using **`Qwen/Qwen2.5-1.5B-Instruct` (FP16)** across 5 distinct factual dossiers (needles at start, middle, and end) and 3 context lengths (`benchmarks/bench_vllm_vs_zllm.py`):
+
+- **Engine configs:** `vLLM 0.36.0` (`dtype=half`, CUDA graphs on, `enable_prefix_caching=True`, `max_model_len=12288`, `gpu_memory_utilization=0.85`; allocated `7.44 GiB` / **`278,528` tokens** GPU KV cache -> ~38 docs at `7.3k` tokens or ~233 docs at `1.2k` tokens before VRAM eviction) vs. `PyTorch 2.14.1+cu130` SDPA vs. uncompressed FP16 `O_DIRECT` disk paging vs. `zLLM` C2 (`O_DIRECT` read + `libzstd` + GPU INT4 dequant; `0.000000` max_abs_diff CPU/GPU parity).
+
+| Avg Prefix Tokens | `vLLM 0.36` Cold TTFT (p50) | `PyTorch` SDPA Cold TTFT (p50) | `vLLM` Warm APC (VRAM Hit) | Raw FP16 Disk (`O_DIRECT`) | **`zLLM` C2 Disk + GPU Dequant** | Disk Footprint (FP16 -> zLLM) | Exact Match (All Modes) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `1,192` | `412.8 ms` | `197.3 ms` | `81.3 ms` | `84.1 ms` | **`73.4 ms`** | `32.59` -> **`6.19 MiB`** (`5.27×`) | `5/5` |
+| `3,704` | `2,574.1 ms` | `681.5 ms` | `101.8 ms` | `168.5 ms` | **`136.9 ms`** | `101.27` -> **`16.38 MiB`** (`6.18×`) | `5/5` |
+| `7,292` | `8,988.6 ms` | `1,592.4 ms` | `231.0 ms` | `339.6 ms` | **`215.0 ms`** | `199.38` -> **`30.02 MiB`** (`6.64×`) | `5/5` |
+
+### `7,292`-Token Breakdown & Hardware Caveat
+- **Disk paging latency (`7,292` tokens):** Raw FP16 `O_DIRECT` read took **`239.1 ms`** (`199.38 MiB`) + `50.1 ms` H2D + `49.8 ms` GPU query = **`339.6 ms`**. `zLLM` C2 took **`16.4 ms`** `O_DIRECT` read (`30.02 MiB`, **14.6× faster disk I/O**) + `109.5 ms` CPU `libzstd` + `29.7 ms` H2D & GPU INT4 dequant + `51.1 ms` GPU query = **`215.0 ms`** (**1.58× faster** than raw FP16 disk paging while using **6.64× less storage**).
+- **`sm_75` Attention Caveat:** On Tesla T4 (`sm_75`), `vLLM 0.36.0` disables FlashAttention-2 (`sm_80+` only) and falls back to `TRITON_ATTN`, making `vLLM` cold prefill slower than PyTorch SDPA (`8.99 s` vs. `1.59 s` at `7.3k`). On Ampere+ GPUs (`L4`/`A100`/`RTX 40xx`), `vLLM` cold prefill will be closer to or faster than PyTorch SDPA, so the conservative cold-prefill speedup reference is **2.69×–7.41×** (vs. PyTorch SDPA) alongside **5.62×–41.81×** vs. `vLLM 0.36.0` on T4.
