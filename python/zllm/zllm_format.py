@@ -401,6 +401,7 @@ def convert_state_dict_to_zllm(
     model_id: str = "custom",
     architecture: str = "Qwen2ForCausalLM",
     attn_dtype: str = "int8",
+    embed_dtype: str = "int8",
     tokenizer_json_bytes: bytes | None = None,
 ) -> Dict[str, Any]:
     """Convert an in-memory PyTorch `state_dict` + `config` into a `.zllm` v1 file."""
@@ -411,6 +412,7 @@ def convert_state_dict_to_zllm(
             "model_id": model_id,
             "architecture": architecture,
             "attn_dtype": attn_dtype,
+            "embed_dtype": embed_dtype,
             "ffn_format": "bp3_dyadic_g128",
             "config": config,
         },
@@ -452,8 +454,12 @@ def convert_state_dict_to_zllm(
             prefix = name[:-len(".weight")]
             writer.add_int8_rowwise_linear(prefix, tensor)
             counts["attn"] += 1
+        elif (name in ("model.embed_tokens.weight", "lm_head.weight")) and embed_dtype == "int8" and len(shape) == 2:
+            prefix = name[:-len(".weight")]
+            writer.add_int8_rowwise_linear(prefix, tensor)
+            counts["other"] += 1
         else:
-            # Keep RMSNorm weights in FP32 for precision; embeddings/biases/lm_head in FP16
+            # Keep RMSNorm weights in FP32 for precision; biases/FP16 embeds in FP16
             t_dtype = "fp32" if "norm" in name else "fp16"
             writer.add_torch_tensor(name, tensor, target_dtype=t_dtype)
             counts["other"] += 1
@@ -479,6 +485,7 @@ def convert_hf_to_zllm(
     model_id_or_path: str,
     out_path: str | Path,
     attn_dtype: str = "int8",
+    embed_dtype: str = "int8",
 ) -> Dict[str, Any]:
     """Load a Hugging Face model (local or Hub) and export it as a single `.zllm` v1 file."""
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -518,5 +525,6 @@ def convert_hf_to_zllm(
         model_id=model_id_or_path,
         architecture=arch,
         attn_dtype=attn_dtype,
+        embed_dtype=embed_dtype,
         tokenizer_json_bytes=tok_bytes,
     )

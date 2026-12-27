@@ -301,9 +301,9 @@ typedef struct {
 
 typedef struct {
     ZllmConfig      cfg;
-    const uint16_t *embed_tokens;
+    LinearWeight    embed_tokens;
     const float    *final_norm;
-    const uint16_t *lm_head;
+    LinearWeight    lm_head;
     const uint8_t  *lm_screen_p0;
     const uint16_t *lm_screen_sc;
     ZllmVocab       vocab;
@@ -366,11 +366,12 @@ static int zllm_model_bind(const ZllmMmap *m, ZllmModel *mdl) {
     mdl->cfg.tie_word_embeddings = parse_json_bool(cfg_p, crem, "tie_word_embeddings", 1);
     mdl->cfg.eos_token_id        = (int)parse_json_number(cfg_p, crem, "eos_token_id", -1);
 
-    mdl->embed_tokens = (const uint16_t *)find_tensor_ptr(m, "model.embed_tokens.weight", NULL);
-    mdl->final_norm   = (const float *)find_tensor_ptr(m, "model.norm.weight", NULL);
-    mdl->lm_head      = (const uint16_t *)find_tensor_ptr(m, "lm_head.weight", NULL);
-    if (!mdl->lm_head && mdl->cfg.tie_word_embeddings) mdl->lm_head = mdl->embed_tokens;
-    if (!mdl->embed_tokens || !mdl->final_norm || !mdl->lm_head) {
+    if (load_linear_weight(m, "model.embed_tokens", &mdl->embed_tokens, 1) != 0) return -1;
+    mdl->final_norm = (const float *)find_tensor_ptr(m, "model.norm.weight", NULL);
+    if (load_linear_weight(m, "lm_head", &mdl->lm_head, 0) != 0 || (!mdl->lm_head.q && !mdl->lm_head.fp16)) {
+        if (mdl->cfg.tie_word_embeddings) mdl->lm_head = mdl->embed_tokens;
+    }
+    if (!mdl->final_norm || (!mdl->lm_head.q && !mdl->lm_head.fp16)) {
         fprintf(stderr, "zllm-run: missing embed_tokens / final_norm / lm_head\n");
         return -1;
     }
@@ -792,7 +793,28 @@ static void apply_rope_vec(float *vec, int n_heads, int head_dim, int pos, float
     }
 }
 
-static inline float dot_fp16_row(const uint16_t *row, const float *x, int D) {
+static inline float dot_linear_row(const LinearWeight *lw, int row_idx, const float *x, int D) {
+    if (lw->q) {
+        const int8_t *row = lw->q + (size_t)row_idx * (size_t)D;
+        float acc = 0.0f;
+        int k = 0;
+#if ZLLM_HAS_AVX2
+        __m256 vacc0 = _mm256_setzero_ps(), vacc1 = _mm256_setzero_ps();
+        for (; k + 15 < D; k += 16) {
+            __m128i q8 = _mm_loadu_si128((const __m128i *)(row + k));
+            vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8)), _mm256_loadu_ps(x + k), vacc0);
+            vacc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q8, 8))), _mm256_loadu_ps(x + k + 8), vacc1);
+        }
+        __m256 vsum = _mm256_add_ps(vacc0, vacc1);
+        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        acc = _mm_cvtss_f32(s4);
+#endif
+        for (; k < D; k++) acc += (float)row[k] * x[k];
+        return acc * zllm_fp16_to_fp32(lw->scales[row_idx]);
+    }
+    const uint16_t *row = lw->fp16 + (size_t)row_idx * (size_t)D;
     float acc = 0.0f;
     int k = 0;
 #if ZLLM_HAS_AVX2 && defined(__F16C__)
@@ -813,16 +835,16 @@ static inline float dot_fp16_row(const uint16_t *row, const float *x, int D) {
     return acc;
 }
 
-static int lm_head_argmax_full(const float *x, const uint16_t *emb, int V, int D) {
+static int lm_head_argmax_full(const float *x, const LinearWeight *emb, int V, int D) {
     float best_val = -1e30f;
     int   best_id  = 0;
     #pragma omp parallel
     {
         float local_val = -1e30f;
         int   local_id  = 0;
-        #pragma omp for schedule(static) nowait
+        #pragma omp for schedule(guided) nowait
         for (int v = 0; v < V; v++) {
-            float acc = dot_fp16_row(emb + (size_t)v * (size_t)D, x, D);
+            float acc = dot_linear_row(emb, v, x, D);
             if (acc > local_val) { local_val = acc; local_id = v; }
         }
         #pragma omp critical
@@ -844,7 +866,7 @@ static int lm_head_argmax_screened(
     const int V = mdl->cfg.vocab_size;
     const int D = mdl->cfg.hidden_size;
     if (!mdl->lm_screen_p0 || !mdl->lm_screen_sc || V % 16 != 0 || D % 128 != 0 || m_tiles <= 0) {
-        return lm_head_argmax_full(x, mdl->lm_head, V, D);
+        return lm_head_argmax_full(x, &mdl->lm_head, V, D);
     }
 
     const int n_tiles  = V / 16;
@@ -873,7 +895,7 @@ static int lm_head_argmax_screened(
     int k_tiles = (m_tiles < n_tiles) ? m_tiles : n_tiles;
     int pin_end = (pin_tokens < V) ? pin_tokens : V;
 
-    /* Stage 2: Exact FP16 refinement ONLY on top-M tiles + pinned hot tokens 0..pin_end-1 */
+    /* Stage 2: INT8 W8A16 (or FP16) refinement ONLY on top-M tiles + pinned hot tokens 0..pin_end-1 */
     float best_val = -1e30f;
     int   best_id  = 0;
     #pragma omp parallel
@@ -882,7 +904,7 @@ static int lm_head_argmax_screened(
         int   li = 0;
         #pragma omp for schedule(guided) nowait
         for (int v = 0; v < pin_end; v++) {
-            float acc = dot_fp16_row(mdl->lm_head + (size_t)v * (size_t)D, x, D);
+            float acc = dot_linear_row(&mdl->lm_head, v, x, D);
             if (acc > lv) { lv = acc; li = v; }
         }
         #pragma omp for schedule(guided) nowait
@@ -892,7 +914,7 @@ static int lm_head_argmax_screened(
             for (int r = 0; r < 16; r++) {
                 int v = row_base + r;
                 if (v < pin_end) continue;
-                float acc = dot_fp16_row(mdl->lm_head + (size_t)v * (size_t)D, x, D);
+                float acc = dot_linear_row(&mdl->lm_head, v, x, D);
                 if (acc > lv) { lv = acc; li = v; }
             }
         }
@@ -976,8 +998,14 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
     const float inv_sqrt_d = 1.0f / sqrtf((float)c->head_dim);
 
     if (token_id < 0 || token_id >= c->vocab_size) token_id = 0;
-    const uint16_t *emb_row = mdl->embed_tokens + (size_t)token_id * (size_t)D;
-    for (int i = 0; i < D; i++) s->x[i] = zllm_fp16_to_fp32(emb_row[i]);
+    if (mdl->embed_tokens.q) {
+        const int8_t *emb_row = mdl->embed_tokens.q + (size_t)token_id * (size_t)D;
+        float sc = zllm_fp16_to_fp32(mdl->embed_tokens.scales[token_id]);
+        for (int i = 0; i < D; i++) s->x[i] = (float)emb_row[i] * sc;
+    } else {
+        const uint16_t *emb_row = mdl->embed_tokens.fp16 + (size_t)token_id * (size_t)D;
+        for (int i = 0; i < D; i++) s->x[i] = zllm_fp16_to_fp32(emb_row[i]);
+    }
 
     for (int l = 0; l < c->num_layers; l++) {
         const LayerWeights *lw = &mdl->layers[l];
