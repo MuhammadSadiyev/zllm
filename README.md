@@ -70,7 +70,7 @@ Measured on real hardware with `Qwen/Qwen2.5-1.5B-Instruct` (see [`docs/BENCHMAR
 | **Document QA (RTX 4050 6 GB GPU)** | `llama.cpp` CUDA: `7.82 s` | **`0.51 s`** | **15.5x faster** |
 | **Long doc from disk (Tesla T4 GPU)** | `PyTorch` `1.59 s` / `vLLM` cold `8.99 s` / FP16 disk `199 MiB` | **`0.215 s`** (`30 MiB`) | **6.6x smaller**, **7.4x+ faster** |
 | **Standalone C decode (Intel i5 CPU)** | `llama.cpp` `Q4_K_M`: `39.49 tok/s` (`1,065 MiB`) | **`49.31 tok/s`** (`775 MiB`) | **+24.9% faster, 290 MiB smaller** *(dense 3-bit)* |
-| **Standalone C + CUDA GPU (RTX 4050)** | `llama.cpp` CUDA `Q4_K_M`: `144.6 tok/s` (`1,065 MiB`) | **`137.2 tok/s`** (`771 MiB` VRAM) | **Zero-SDK dynamic CUDA (`--gpu`), 294 MiB less VRAM** |
+| **Standalone C + CUDA GPU (RTX 4050)** | `llama.cpp` CUDA `Q4_K_M`: `144.6 tok/s` (`1,065 MiB`) | **`151.1 tok/s`** (`771 MiB` VRAM) | **+4.5% faster, 294 MiB less VRAM** *(CUDA Graphs, zero SDK)* |
 
 ## Standalone C + CUDA engine (`zllm-run`)
 
@@ -80,14 +80,14 @@ Measured on real hardware with `Qwen/Qwen2.5-1.5B-Instruct` (see [`docs/BENCHMAR
 zllm convert Qwen/Qwen2.5-1.5B-Instruct --out qwen2.5-1.5b.zllm
 # Run on CPU (AVX2 / AVX-512)
 ./build/zllm-run qwen2.5-1.5b.zllm -i --steps 64 --threads 8
-# Run natively on NVIDIA CUDA GPU (RTX 4050: 137.2 tok/s, 771 MiB VRAM)
+# Run natively on NVIDIA CUDA GPU (RTX 4050: 151.1 tok/s, 771 MiB VRAM)
 ./build/zllm-run qwen2.5-1.5b.zllm --gpu --prompt "What is the capital of France?" --chat --steps 64
 # Pure-C SSD document KV memory (7.25 ms load, 28x faster than cold prefill)
 ./build/zllm-run qwen2.5-1.5b.zllm --doc dossier.txt --save-kv dossier.kvr2
 ./build/zllm-run qwen2.5-1.5b.zllm --load-kv dossier.kvr2 --prompt "Where is Project Aegis headquartered?"
 ```
 
-> **Note:** On an Intel Core i5-13420H + RTX 4050 laptop, `zllm-run` runs dense 3-bit QAT weights at **`49.31 tok/s` on CPU** and **`137.21 tok/s` on CUDA GPU** (`771.1 MiB` VRAM), generating coherent English and exact RAG answers after 1,000 QAT steps (`PPL 1,550 -> 30.06`, `RAG 66.7%`, `Math 50.0%`). Longer QAT runs to match full FP16 quality are in progress (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#7-a100-1000-step-dense-3-plane-qat--standalone-c-engine-zllm-run-v072)).
+> **Note:** On an Intel Core i5-13420H + RTX 4050 laptop, `zllm-run` runs dense 3-bit QAT weights at **`49.31 tok/s` on CPU** and **`151.06 tok/s` on CUDA GPU** (`771.1 MiB` VRAM, with CUDA Graphs), outperforming `llama.cpp Q4_K_M` on both CPU and GPU while generating coherent English and exact RAG answers after 1,000 QAT steps (`PPL 1,550 -> 30.06`, `RAG 66.7%`, `Math 50.0%`). Longer QAT runs to match full FP16 quality are in progress (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#7-a100-1000-step-dense-3-plane-qat--standalone-c-engine-zllm-run-v072)).
 
 ## Documentation
 

@@ -25,6 +25,8 @@ typedef void    *CUcontext;
 typedef void    *CUmodule;
 typedef void    *CUfunction;
 typedef void    *CUstream;
+typedef void    *CUgraph;
+typedef void    *CUgraphExec;
 typedef uint64_t CUdeviceptr;
 
 typedef int      nvrtcResult;
@@ -53,6 +55,16 @@ typedef struct {
     CUresult (*cuMemsetD8_v2)(CUdeviceptr, unsigned char, size_t);
     CUresult (*cuMemcpyHtoD_v2)(CUdeviceptr, const void *, size_t);
     CUresult (*cuMemcpyDtoH_v2)(void *, CUdeviceptr, size_t);
+    CUresult (*cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void *, size_t, CUstream);
+    CUresult (*cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);
+    CUresult (*cuStreamCreate)(CUstream *, unsigned int);
+    CUresult (*cuStreamSynchronize)(CUstream);
+    CUresult (*cuStreamBeginCapture_v2)(CUstream, int);
+    CUresult (*cuStreamEndCapture)(CUstream, CUgraph *);
+    CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec *, CUgraph, uint64_t);
+    CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
+    CUresult (*cuGraphExecDestroy)(CUgraphExec);
+    CUresult (*cuGraphDestroy)(CUgraph);
     CUresult (*cuModuleLoadData)(CUmodule *, const void *);
     CUresult (*cuModuleUnload)(CUmodule);
     CUresult (*cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
@@ -132,6 +144,16 @@ static int zllm_cuda_load_api(CudaApi *api) {
     LOAD_SYM(api->h_cuda, cuMemsetD8_v2,        "cuMemsetD8_v2");
     LOAD_SYM(api->h_cuda, cuMemcpyHtoD_v2,      "cuMemcpyHtoD_v2");
     LOAD_SYM(api->h_cuda, cuMemcpyDtoH_v2,      "cuMemcpyDtoH_v2");
+    LOAD_SYM(api->h_cuda, cuMemcpyHtoDAsync_v2, "cuMemcpyHtoDAsync_v2");
+    LOAD_SYM(api->h_cuda, cuMemcpyDtoHAsync_v2, "cuMemcpyDtoHAsync_v2");
+    LOAD_SYM(api->h_cuda, cuStreamCreate,       "cuStreamCreate");
+    LOAD_SYM(api->h_cuda, cuStreamSynchronize,  "cuStreamSynchronize");
+    LOAD_SYM(api->h_cuda, cuStreamBeginCapture_v2, "cuStreamBeginCapture_v2");
+    LOAD_SYM(api->h_cuda, cuStreamEndCapture,   "cuStreamEndCapture");
+    LOAD_SYM(api->h_cuda, cuGraphInstantiateWithFlags, "cuGraphInstantiateWithFlags");
+    LOAD_SYM(api->h_cuda, cuGraphLaunch,        "cuGraphLaunch");
+    LOAD_SYM(api->h_cuda, cuGraphExecDestroy,   "cuGraphExecDestroy");
+    LOAD_SYM(api->h_cuda, cuGraphDestroy,       "cuGraphDestroy");
     LOAD_SYM(api->h_cuda, cuModuleLoadData,     "cuModuleLoadData");
     LOAD_SYM(api->h_cuda, cuModuleUnload,       "cuModuleUnload");
     LOAD_SYM(api->h_cuda, cuModuleGetFunction,  "cuModuleGetFunction");
@@ -182,12 +204,14 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "\n"
 "extern \"C\" {\n"
 "\n"
-"__global__ void k_embed_int8(float *x, const i8 *q, const u16 *sc, int tok, int D) {\n"
+"__global__ void k_embed_int8(float *x, const i8 *q, const u16 *sc, const int *meta, int D) {\n"
+"    int tok = meta[0];\n"
 "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
 "    if (i < D) x[i] = (float)q[(u64)tok * (u64)D + i] * fp16_to_fp32(sc[tok]);\n"
 "}\n"
 "\n"
-"__global__ void k_embed_fp16(float *x, const u16 *emb, int tok, int D) {\n"
+"__global__ void k_embed_fp16(float *x, const u16 *emb, const int *meta, int D) {\n"
+"    int tok = meta[0];\n"
 "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
 "    if (i < D) x[i] = fp16_to_fp32(emb[(u64)tok * (u64)D + i]);\n"
 "}\n"
@@ -259,7 +283,8 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "__global__ void k_rope_kv_store(float *q, float *k, const float *v,\n"
 "                                u16 *k_cache, u16 *v_cache,\n"
 "                                int n_heads, int n_kv_heads, int head_dim,\n"
-"                                int pos, int max_seq, float rope_theta) {\n"
+"                                const int *meta, int max_seq, float rope_theta) {\n"
+"    int pos = meta[1];\n"
 "    int half = head_dim >> 1;\n"
 "    int i = threadIdx.x;\n"
 "    int h = blockIdx.x;\n"
@@ -327,7 +352,8 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "__global__ void k_gqa_attention(float *out, const float * __restrict__ q,\n"
 "                                const u16 * __restrict__ k_cache, const u16 * __restrict__ v_cache,\n"
 "                                float *att_scores, int n_heads, int n_kv_heads, int head_dim,\n"
-"                                int pos, int max_seq) {\n"
+"                                const int *meta, int max_seq) {\n"
+"    int pos = meta[1];\n"
 "    int h = blockIdx.x;\n"
 "    int lane = threadIdx.x;\n"
 "    if (h >= n_heads || lane >= 32) return;\n"
@@ -490,7 +516,7 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    }\n"
 "}\n"
 "\n"
-"/* GPU Stage-1 Plane-0 lm_head Screening (reads 32 MiB instead of 233 MiB!) */\n"
+"/* GPU Stage-1 Plane-0 lm_head Screening (256 threads = 16 rows x 16 threads/row, 32 MiB instead of 233 MiB!) */\n"
 "__global__ void k_lm_screen_p0(float *tile_scores, float *blk_max, const float * __restrict__ x,\n"
 "                               const u8 * __restrict__ p0, const u16 * __restrict__ p0_sc, int n_tiles, int D) {\n"
 "    __shared__ float sx[128];\n"
@@ -498,32 +524,32 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    int t = blockIdx.x;\n"
 "    if (t >= n_tiles) return;\n"
 "    int tid = threadIdx.x;\n"
-"    int r = tid >> 2;\n"
-"    int j = tid & 3;\n"
+"    int r = tid >> 4;\n"
+"    int j = tid & 15;\n"
 "    int n_groups = D >> 7;\n"
 "    float acc = 0.0f;\n"
 "    for (int g = 0; g < n_groups; g++) {\n"
-"        sx[tid]      = x[g * 128 + tid];\n"
-"        sx[tid + 64] = x[g * 128 + tid + 64];\n"
+"        if (tid < 128) sx[tid] = x[g * 128 + tid];\n"
 "        __syncthreads();\n"
 "        u64 tg = (u64)t * (u64)n_groups + (u64)g;\n"
-"        u32 w0 = ((const u32 *)(p0 + tg * 256 + r * 16))[j];\n"
-"        const float *xg = sx + j * 32;\n"
+"        u32 w0 = p0[tg * 256 + r * 16 + j];\n"
+"        const float *xg = sx + j * 8;\n"
 "        float s = 0.0f;\n"
 "        #pragma unroll\n"
-"        for (int b = 0; b < 32; b++) s += (((w0 >> b) & 1u) ? xg[b] : -xg[b]);\n"
+"        for (int b = 0; b < 8; b++) s += (((w0 >> b) & 1u) ? xg[b] : -xg[b]);\n"
 "        acc = fmaf(s, fp16_to_fp32(p0_sc[tg * 16 + r]), acc);\n"
 "        __syncthreads();\n"
 "    }\n"
 "    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);\n"
 "    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);\n"
+"    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);\n"
+"    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);\n"
 "    if (j == 0) st[r] = acc;\n"
 "    __syncthreads();\n"
 "    if (tid == 0) {\n"
 "        float mx = st[0];\n"
 "        for (int i = 1; i < 16; i++) if (st[i] > mx) mx = st[i];\n"
 "        tile_scores[t] = mx;\n"
-"        /* Atomic max not needed: reduce in small kernel */\n"
 "    }\n"
 "}\n"
 "\n"
@@ -549,7 +575,8 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "__global__ void k_lm_screen_refine(float *blk_val, int *blk_id, const float * __restrict__ x,\n"
 "                                   const i8 * __restrict__ q8, const u16 * __restrict__ sc,\n"
 "                                   const float * __restrict__ tile_scores, const float * __restrict__ thresh_ptr,\n"
-"                                   int V, int D, int pin_end, const int *recent, int n_recent, float rep_penalty) {\n"
+"                                   int V, int D, int pin_end, const int *recent, const int *meta, float rep_penalty) {\n"
+"    int n_recent = meta[2];\n"
 "    __shared__ float sv[4];\n"
 "    __shared__ int   si[4];\n"
 "    float thresh = thresh_ptr[0];\n"
@@ -649,7 +676,11 @@ typedef struct {
     int         max_seq;
     CUdeviceptr d_x, d_xb, d_q, d_k, d_v, d_hb, d_att_scores;
     CUdeviceptr d_k_cache, d_v_cache;
-    CUdeviceptr d_blk_val, d_blk_id, d_out_tok, d_recent;
+    CUdeviceptr d_blk_val, d_blk_id, d_out_tok, d_recent, d_step_meta;
+    CUstream    stream;
+    CUgraph     decode_graph;
+    CUgraphExec decode_graph_exec;
+    int         graph_ready;
 } CudaRuntime;
 
 static CUdeviceptr zllm_cu_upload(CudaRuntime *cr, const void *host_ptr, size_t nbytes) {
@@ -688,6 +719,7 @@ static int zllm_cuda_init(CudaRuntime *cr) {
     cr->api.cuDeviceGetAttribute(&cr->cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cr->dev);
     cr->api.cuDeviceTotalMem_v2(&cr->total_vram, cr->dev);
     if (cr->api.cuCtxCreate_v2(&cr->ctx, 0, cr->dev) != CUDA_SUCCESS) { fprintf(stderr, "zllm-cuda: cuCtxCreate failed\n"); return -4; }
+    cr->api.cuStreamCreate(&cr->stream, 0);
 
     /* Compile embedded CUDA C++ kernels to native CUBIN via NVRTC */
     nvrtcProgram prog = NULL;
