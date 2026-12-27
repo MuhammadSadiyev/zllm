@@ -182,6 +182,7 @@ Scaling `benchmarks/train_qat_dense3.py` to **1,000 steps (`4.10M` tokens, `Adam
 | **Step 300** | 1.23M | 50.709 | 0.0% (0/3) | 0.0% (0/2) | Loss `10.17 -> 3.46` |
 | **Step 600** | 2.46M | 43.523 | 0.0% (0/3) | 0.0% (0/2) | Exported `839.72 MiB` |
 | **Step 1,000** | **4.10M** | **30.057** (**51.6× ↓**) | **66.7% (2/3)** | **50.0% (1/2)** | First 3-bit Math solve (`150km`) + `"Sendai"`, `"Dr. Kenji Sato"` |
+| **Step 3,000 (A100-80GB, `66.8 min`)** | **12.29M** | **24.201** (**64.1× ↓**) | **66.7% (2/3)** | **50.0% (1/2)** | Published on Hugging Face: [`xabarquti/Qwen2.5-1.5B-Instruct-zLLM`](https://huggingface.co/xabarquti/Qwen2.5-1.5B-Instruct-zLLM) (`775.22 MiB`, solves `60*2.5=150 km` & explains CPU cache cleanly on RTX 4050) |
 
 ### Live End-to-End CPU Decode (`zllm-run.exe v0.7.2` vs. `llama.cpp b13717`, Intel Core i5-13420H)
 
