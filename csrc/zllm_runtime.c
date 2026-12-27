@@ -19,6 +19,7 @@
  */
 
 #include "common.h"
+#include "zllm_cuda.h"
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -1624,6 +1625,183 @@ static char *read_text_file(const char *path) {
     return buf;
 }
 
+static void zllm_cuda_upload_linear(CudaRuntime *cr, const LinearWeight *src, CudaLinear *dst, int M, int K) {
+    memset(dst, 0, sizeof(*dst));
+    if (src->q4 && src->q4_scales) {
+        dst->is_q4 = 1;
+        dst->q4    = zllm_cu_upload(cr, src->q4,        (size_t)M * (size_t)(K / 2));
+        dst->q4_sc = zllm_cu_upload(cr, src->q4_scales, (size_t)M * (size_t)(K / 32) * 2);
+    } else if (src->q && src->scales) {
+        dst->is_q4 = 0;
+        dst->q8    = zllm_cu_upload(cr, src->q,      (size_t)M * (size_t)K);
+        dst->sc    = zllm_cu_upload(cr, src->scales, (size_t)M * 2);
+    }
+    if (src->bias) dst->bias = zllm_cu_upload(cr, src->bias, (size_t)M * 2);
+}
+
+static void zllm_cuda_upload_bp3(CudaRuntime *cr, const BitPlaneWeight *src, CudaBP3 *dst, int M, int K) {
+    size_t n_tiles = (size_t)(M / 16), n_groups = (size_t)(K / 128);
+    dst->p0  = zllm_cu_upload(cr, src->plane0,  n_tiles * n_groups * 256);
+    dst->p12 = zllm_cu_upload(cr, src->plane12, n_tiles * n_groups * 512);
+    dst->sc  = zllm_cu_upload(cr, src->scales,  n_tiles * n_groups * 32);
+}
+
+static int zllm_cuda_upload_model(CudaRuntime *cr, const ZllmModel *mdl, int max_seq) {
+    const ZllmConfig *c = &mdl->cfg;
+    const int D = c->hidden_size, F = c->intermediate_size, V = c->vocab_size;
+    const int q_dim = c->num_heads * c->head_dim, kv_dim = c->num_kv_heads * c->head_dim;
+
+    if (mdl->embed_tokens.q && mdl->embed_tokens.scales) {
+        cr->d_embed_q8 = zllm_cu_upload(cr, mdl->embed_tokens.q,      (size_t)V * (size_t)D);
+        cr->d_embed_sc = zllm_cu_upload(cr, mdl->embed_tokens.scales, (size_t)V * 2);
+    } else {
+        cr->d_embed_fp16 = zllm_cu_upload(cr, mdl->embed_tokens.fp16, (size_t)V * (size_t)D * 2);
+    }
+    cr->d_final_norm = zllm_cu_upload(cr, mdl->final_norm, (size_t)D * sizeof(float));
+    if (mdl->lm_head.q == mdl->embed_tokens.q && cr->d_embed_q8) {
+        cr->d_lm_q8 = cr->d_embed_q8;
+        cr->d_lm_sc = cr->d_embed_sc;
+    } else if (mdl->lm_head.q && mdl->lm_head.scales) {
+        cr->d_lm_q8 = zllm_cu_upload(cr, mdl->lm_head.q,      (size_t)V * (size_t)D);
+        cr->d_lm_sc = zllm_cu_upload(cr, mdl->lm_head.scales, (size_t)V * 2);
+    } else {
+        fprintf(stderr, "zllm-cuda: GPU path currently requires INT8 embeddings/lm_head (.zllm v0.7+)\n");
+        return -1;
+    }
+
+    cr->num_layers = c->num_layers;
+    cr->layers = (CudaLayer *)calloc((size_t)c->num_layers, sizeof(CudaLayer));
+    for (int l = 0; l < c->num_layers; l++) {
+        const LayerWeights *lw = &mdl->layers[l];
+        CudaLayer *cl = &cr->layers[l];
+        cl->in_norm   = zllm_cu_upload(cr, lw->in_norm,   (size_t)D * sizeof(float));
+        cl->post_norm = zllm_cu_upload(cr, lw->post_norm, (size_t)D * sizeof(float));
+        zllm_cuda_upload_linear(cr, &lw->wq, &cl->wq, q_dim,  D);
+        zllm_cuda_upload_linear(cr, &lw->wk, &cl->wk, kv_dim, D);
+        zllm_cuda_upload_linear(cr, &lw->wv, &cl->wv, kv_dim, D);
+        zllm_cuda_upload_linear(cr, &lw->wo, &cl->wo, D,      q_dim);
+        zllm_cuda_upload_bp3(cr, &lw->w_gate, &cl->w_gate, F, D);
+        zllm_cuda_upload_bp3(cr, &lw->w_up,   &cl->w_up,   F, D);
+        zllm_cuda_upload_bp3(cr, &lw->w_down, &cl->w_down, D, F);
+    }
+
+    cr->max_seq      = max_seq;
+    cr->d_x          = zllm_cu_alloc(cr, (size_t)D * sizeof(float));
+    cr->d_xb         = zllm_cu_alloc(cr, (size_t)D * sizeof(float));
+    cr->d_q          = zllm_cu_alloc(cr, (size_t)q_dim * sizeof(float));
+    cr->d_k          = zllm_cu_alloc(cr, (size_t)kv_dim * sizeof(float));
+    cr->d_v          = zllm_cu_alloc(cr, (size_t)kv_dim * sizeof(float));
+    cr->d_hb         = zllm_cu_alloc(cr, (size_t)F * sizeof(float));
+    cr->d_att_scores = zllm_cu_alloc(cr, (size_t)c->num_heads * (size_t)max_seq * sizeof(float));
+    cr->d_k_cache    = zllm_cu_alloc(cr, (size_t)c->num_layers * (size_t)max_seq * (size_t)kv_dim * 2);
+    cr->d_v_cache    = zllm_cu_alloc(cr, (size_t)c->num_layers * (size_t)max_seq * (size_t)kv_dim * 2);
+    cr->d_blk_val    = zllm_cu_alloc(cr, 512 * sizeof(float));
+    cr->d_blk_id     = zllm_cu_alloc(cr, 512 * sizeof(int));
+    cr->d_out_tok    = zllm_cu_alloc(cr, sizeof(int));
+    cr->d_recent     = zllm_cu_alloc(cr, 64 * sizeof(int));
+    return 0;
+}
+
+static void zllm_cuda_launch_linear(CudaRuntime *cr, CUdeviceptr d_out, CUdeviceptr d_x,
+                                    const CudaLinear *w, int M, int K, int add_to_out) {
+    unsigned int grid = (unsigned int)((M + 3) / 4);
+    if (w->is_q4) {
+        void *args[] = { &d_out, &d_x, (void *)&w->q4, (void *)&w->q4_sc, (void *)&w->bias, &M, &K, &add_to_out };
+        cr->api.cuLaunchKernel(cr->fn_matvec_int4, grid, 1, 1, 128, 1, 1, 0, NULL, args, NULL);
+    } else {
+        void *args[] = { &d_out, &d_x, (void *)&w->q8, (void *)&w->sc, (void *)&w->bias, &M, &K, &add_to_out };
+        cr->api.cuLaunchKernel(cr->fn_matvec_int8, grid, 1, 1, 128, 1, 1, 0, NULL, args, NULL);
+    }
+}
+
+static int zllm_cuda_forward_token(CudaRuntime *cr, const ZllmModel *mdl, int token_id, int pos,
+                                   int compute_logits, const int *recent, int n_recent, float rep_penalty) {
+    const ZllmConfig *c = &mdl->cfg;
+    int D = c->hidden_size, F = c->intermediate_size, V = c->vocab_size;
+    int q_dim = c->num_heads * c->head_dim, kv_dim = c->num_kv_heads * c->head_dim;
+    int n_heads = c->num_heads, n_kv_heads = c->num_kv_heads, head_dim = c->head_dim;
+    int max_seq = cr->max_seq;
+    float eps = c->rms_norm_eps, theta = c->rope_theta;
+
+    if (token_id < 0 || token_id >= V) token_id = 0;
+    {
+        unsigned int grid = (unsigned int)((D + 255) / 256);
+        if (cr->d_embed_q8) {
+            void *args[] = { &cr->d_x, &cr->d_embed_q8, &cr->d_embed_sc, &token_id, &D };
+            cr->api.cuLaunchKernel(cr->fn_embed_int8, grid, 1, 1, 256, 1, 1, 0, NULL, args, NULL);
+        } else {
+            void *args[] = { &cr->d_x, &cr->d_embed_fp16, &token_id, &D };
+            cr->api.cuLaunchKernel(cr->fn_embed_fp16, grid, 1, 1, 256, 1, 1, 0, NULL, args, NULL);
+        }
+    }
+
+    for (int l = 0; l < c->num_layers; l++) {
+        const CudaLayer *cl = &cr->layers[l];
+        {
+            void *args[] = { &cr->d_xb, &cr->d_x, (void *)&cl->in_norm, &D, &eps };
+            cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, NULL, args, NULL);
+        }
+        zllm_cuda_launch_linear(cr, cr->d_q, cr->d_xb, &cl->wq, q_dim,  D, 0);
+        zllm_cuda_launch_linear(cr, cr->d_k, cr->d_xb, &cl->wk, kv_dim, D, 0);
+        zllm_cuda_launch_linear(cr, cr->d_v, cr->d_xb, &cl->wv, kv_dim, D, 0);
+
+        size_t layer_bytes = (size_t)l * (size_t)max_seq * (size_t)kv_dim * 2;
+        CUdeviceptr lk = cr->d_k_cache + layer_bytes;
+        CUdeviceptr lv = cr->d_v_cache + layer_bytes;
+        {
+            void *args[] = { &cr->d_q, &cr->d_k, &cr->d_v, &lk, &lv, &n_heads, &n_kv_heads, &head_dim, &pos, &max_seq, &theta };
+            cr->api.cuLaunchKernel(cr->fn_rope_kv_store, (unsigned int)n_heads, 1, 1, (unsigned int)(head_dim / 2), 1, 1, 0, NULL, args, NULL);
+        }
+        {
+            void *args[] = { &cr->d_xb, &cr->d_q, &lk, &lv, &cr->d_att_scores, &n_heads, &n_kv_heads, &head_dim, &pos, &max_seq };
+            cr->api.cuLaunchKernel(cr->fn_gqa_attention, (unsigned int)n_heads, 1, 1, (unsigned int)head_dim, 1, 1, 0, NULL, args, NULL);
+        }
+        zllm_cuda_launch_linear(cr, cr->d_x, cr->d_xb, &cl->wo, D, q_dim, 1);
+
+        {
+            void *args[] = { &cr->d_xb, &cr->d_x, (void *)&cl->post_norm, &D, &eps };
+            cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, NULL, args, NULL);
+        }
+        {
+            void *args[] = {
+                &cr->d_hb, &cr->d_xb,
+                (void *)&cl->w_gate.p0, (void *)&cl->w_gate.p12, (void *)&cl->w_gate.sc,
+                (void *)&cl->w_up.p0,   (void *)&cl->w_up.p12,   (void *)&cl->w_up.sc,
+                &F, &D
+            };
+            cr->api.cuLaunchKernel(cr->fn_fused_swiglu_bp3, (unsigned int)(F / 16), 1, 1, 64, 1, 1, 0, NULL, args, NULL);
+        }
+        {
+            void *args[] = {
+                &cr->d_x, &cr->d_hb,
+                (void *)&cl->w_down.p0, (void *)&cl->w_down.p12, (void *)&cl->w_down.sc,
+                &D, &F
+            };
+            cr->api.cuLaunchKernel(cr->fn_matvec_bp3_add, (unsigned int)(D / 16), 1, 1, 64, 1, 1, 0, NULL, args, NULL);
+        }
+    }
+
+    if (!compute_logits) return -1;
+    {
+        void *args[] = { &cr->d_xb, &cr->d_x, &cr->d_final_norm, &D, &eps };
+        cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, NULL, args, NULL);
+    }
+    int nr = (n_recent > 64) ? 64 : n_recent;
+    if (nr > 0 && recent) cr->api.cuMemcpyHtoD_v2(cr->d_recent, recent, (size_t)nr * sizeof(int));
+    int n_blocks = 512;
+    {
+        void *args[] = { &cr->d_blk_val, &cr->d_blk_id, &cr->d_xb, &cr->d_lm_q8, &cr->d_lm_sc, &V, &D, &cr->d_recent, &nr, &rep_penalty };
+        cr->api.cuLaunchKernel(cr->fn_lm_s1, (unsigned int)n_blocks, 1, 1, 128, 1, 1, 0, NULL, args, NULL);
+    }
+    {
+        void *args[] = { &cr->d_out_tok, &cr->d_blk_val, &cr->d_blk_id, &n_blocks };
+        cr->api.cuLaunchKernel(cr->fn_lm_s2, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL);
+    }
+    int out_tok = 0;
+    cr->api.cuMemcpyDtoH_v2(&out_tok, cr->d_out_tok, sizeof(int));
+    return out_tok;
+}
+
 /* -------------------------------------------------------------------------- */
 /* 8. Standalone CLI (`zllm-run`)                                             */
 /* -------------------------------------------------------------------------- */
@@ -1667,6 +1845,7 @@ int main(int argc, char **argv) {
     const char *load_kv     = NULL;
     const char *tokens_str  = NULL;
     int   use_chat    = 0;
+    int   use_gpu     = 0;
     int   interactive = 0;
     int   steps       = 64;
     int   ctx_size    = 2048;
@@ -1687,6 +1866,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--load-kv") == 0 && i + 1 < argc) load_kv = argv[++i];
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens_str = argv[++i];
         else if (strcmp(argv[i], "--chat") == 0) use_chat = 1;
+        else if (strcmp(argv[i], "--gpu") == 0) use_gpu = 1;
         else if (strcmp(argv[i], "--interactive") == 0 || strcmp(argv[i], "-i") == 0) { interactive = 1; use_chat = 1; }
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx-size") == 0 && i + 1 < argc) ctx_size = atoi(argv[++i]);
@@ -1928,6 +2108,63 @@ int main(int argc, char **argv) {
     }
 
     int max_seq = loaded_S + n_prompt + steps + 32;
+
+    if (use_gpu) {
+        double t_cu0 = zllm_now_ms();
+        CudaRuntime cr;
+        if (zllm_cuda_init(&cr) != 0 || zllm_cuda_upload_model(&cr, &mdl, max_seq) != 0) {
+            free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm); return 1;
+        }
+        double cu_init_ms = zllm_now_ms() - t_cu0;
+        int stop_ids[8], n_stop = 0;
+        if (mdl.cfg.eos_token_id >= 0) stop_ids[n_stop++] = mdl.cfg.eos_token_id;
+        if (mdl.vocab.ht_ids) {
+            int s1 = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10);
+            int s2 = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|endoftext|>", 13);
+            if (s1 >= 0) stop_ids[n_stop++] = s1;
+            if (s2 >= 0) stop_ids[n_stop++] = s2;
+        }
+
+        printf("[zllm-run] GPU=%s (sm_%d%d, %.1f/%.1f MiB VRAM) | L=%d D=%d F=%d | mmap=%.1f ms | cuda_init=%.1f ms\n",
+               cr.dev_name, cr.cc_major, cr.cc_minor,
+               (double)cr.used_vram / (1024.0 * 1024.0), (double)cr.total_vram / (1024.0 * 1024.0),
+               mdl.cfg.num_layers, mdl.cfg.hidden_size, mdl.cfg.intermediate_size, open_ms, cu_init_ms);
+
+        double t_p0 = zllm_now_ms();
+        int next_tok = 0, pos = 0;
+        for (int i = 0; i < n_prompt; i++) {
+            next_tok = zllm_cuda_forward_token(&cr, &mdl, prompt[i], pos++, (i == n_prompt - 1), NULL, 0, rep_penalty);
+        }
+        cr.api.cuCtxSynchronize();
+        double p_ms = zllm_now_ms() - t_p0;
+
+        int gen_ids[2048], n_gen = 0;
+        int stopped = 0;
+        for (int k = 0; k < n_stop; k++) if (next_tok == stop_ids[k]) stopped = 1;
+        if (steps > 0 && !stopped) {
+            gen_ids[n_gen++] = next_tok;
+            if (prompt_text) { printf("OUTPUT: "); vocab_print_token(&mdl.vocab, next_tok); fflush(stdout); }
+        }
+        double t_d0 = zllm_now_ms();
+        for (int s = 1; s < steps && n_gen < 2048 && !stopped; s++) {
+            int win = (n_gen < 64) ? n_gen : 64;
+            next_tok = zllm_cuda_forward_token(&cr, &mdl, next_tok, pos++, 1, gen_ids + (n_gen - win), win, rep_penalty);
+            for (int k = 0; k < n_stop; k++) if (next_tok == stop_ids[k]) stopped = 1;
+            if (stopped) break;
+            gen_ids[n_gen++] = next_tok;
+            if (prompt_text) { vocab_print_token(&mdl.vocab, next_tok); fflush(stdout); }
+        }
+        cr.api.cuCtxSynchronize();
+        double d_ms = zllm_now_ms() - t_d0;
+        if (prompt_text && n_gen > 0) printf("\n");
+        double dec_tps = (n_gen > 1 && d_ms > 0.0) ? ((double)(n_gen - 1) * 1000.0 / d_ms) : 0.0;
+        printf("[zllm-run] GPU Prefill: %d tok in %.1f ms (%.2f tok/s) | GPU Decode: %d tok in %.1f ms (%.2f tok/s)\n",
+               n_prompt, p_ms, (double)n_prompt * 1000.0 / (p_ms > 1e-6 ? p_ms : 1.0), n_gen, d_ms, dec_tps);
+        cr.api.cuCtxDestroy_v2(cr.ctx);
+        free(cr.layers); free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm);
+        return 0;
+    }
+
     RunState state;
     run_state_alloc(&state, &mdl.cfg, max_seq, keep_ratio, lm_tiles, pin_tokens, rep_penalty);
     state.temp = temp; state.top_p = top_p; state.rng = seed ? seed : 42u;

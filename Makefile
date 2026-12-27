@@ -9,6 +9,7 @@ ifeq ($(OS),Windows_NT)
 else
 	MKDIR_BUILD = mkdir -p $(BUILD_DIR)
 	RM_CLEAN    = rm -rf $(BUILD_DIR) __pycache__ python/zllm/__pycache__ tests/__pycache__ .pytest_cache
+	LDFLAGS    += -ldl
 endif
 
 FFN_LIB     := $(BUILD_DIR)/libzllm_ffn.so
