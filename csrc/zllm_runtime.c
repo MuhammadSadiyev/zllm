@@ -1,19 +1,21 @@
 /*
- * zllm_runtime.c — Standalone Zero-Dependency C11 + OpenMP `.zllm` v1 Inference Engine (`v0.6.0`)
+ * zllm_runtime.c — Standalone Zero-Dependency C11 + OpenMP + SIMD `.zllm` v1 Engine (`v0.7.0`)
  *
  * Directly memory-maps (mmap / MapViewOfFile) a 64B-aligned `.zllm` v1 binary model and
  * executes the complete Qwen2 / Llama Transformer forward pass natively in C:
+ *   - Embedded zero-dependency BPE Tokenizer (`--prompt "Hello"`, `--chat`, streaming UTF-8 output)
  *   - FP16 Token Embeddings (with tied lm_head support)
  *   - RMSNorm (FP32)
- *   - GQA Attention with per-row INT8 (or FP16) projections, optional Q/K/V biases, and RoPE
- *   - SwiGLU FFN using zLLM's exact 3-Plane Dyadic Bit-Plane layout (`bp3_plane0`, `bp3_plane12`,
- *     `bp3_scales`) matching `csrc/bitplane_ffn.c` and `python/zllm/zllm_format.py`
- *   - Final RMSNorm + FP16 lm_head argmax decoding
+ *   - GQA Attention with per-row INT8 AVX2 (or FP16) projections, optional Q/K/V biases, and RoPE
+ *   - SwiGLU FFN using AVX-512 VPOPCNTDQ / AVX2 VPSHUFB LUT 3-Plane Bit-Plane kernels
+ *     with optional 2-Phase Tile-Sparse routing (`--keep-ratio 0.25`)
+ *   - Two-Stage Plane-0 `lm_head` Screening (`--lm-tiles 512 --pin-tokens 8192`) cutting
+ *     lm_head DRAM traffic by ~85% on 151k-vocab models
  *
  * Build:
  *   make build   (produces build/zllm-run or build/zllm-run.exe)
  * Usage:
- *   ./build/zllm-run model.zllm --tokens "151644,8948,198" --steps 16 --threads 8
+ *   ./build/zllm-run model.zllm --prompt "What is 2+2?" --chat --steps 32 --threads 12
  */
 
 #include "common.h"
@@ -123,9 +125,7 @@ static const char *find_json_key(const char *buf, size_t len, const char *key) {
     if (plen <= 0 || (size_t)plen >= len) return NULL;
     const char *end = buf + len - (size_t)plen;
     for (const char *p = buf; p <= end; p++) {
-        if (*p == '"' && memcmp(p, pat, (size_t)plen) == 0) {
-            return p + plen;
-        }
+        if (*p == '"' && memcmp(p, pat, (size_t)plen) == 0) return p + plen;
     }
     return NULL;
 }
@@ -134,7 +134,7 @@ static double parse_json_number(const char *buf, size_t len, const char *key, do
     const char *p = find_json_key(buf, len, key);
     if (!p) return def_val;
     while (*p == ' ' || *p == '\t' || *p == '[') p++;
-    if (*p == 'n') return def_val; /* null */
+    if (*p == 'n') return def_val;
     return strtod(p, NULL);
 }
 
@@ -154,7 +154,6 @@ static const void *find_tensor_ptr(const ZllmMmap *m, const char *name, uint64_t
     const char *entry = find_json_key(t_sec, rem, name);
     if (!entry) return NULL;
     size_t erem = (size_t)((m->manifest + m->manifest_len) - entry);
-    /* Limit search to the closing brace of this tensor entry */
     const char *brace = (const char *)memchr(entry, '}', erem);
     if (!brace) return NULL;
     size_t elen = (size_t)(brace - entry);
@@ -170,14 +169,121 @@ static const void *find_tensor_ptr(const ZllmMmap *m, const char *name, uint64_t
 }
 
 /* -------------------------------------------------------------------------- */
-/* 3. Model Weight Pointers & Quantized Kernels                               */
+/* 3. Embedded Zero-Dependency BPE Tokenizer                                  */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    int             vocab_size;
+    const uint8_t  *bytes;
+    const uint32_t *offsets;
+    const int32_t  *ranks;
+    int            *ht_ids;    /* open-addressing hash table -> token_id (-1 empty) */
+    uint32_t        ht_mask;
+    int             byte_tok[256];
+} ZllmVocab;
+
+static uint64_t fnv1a_bytes(const uint8_t *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void vocab_build_hash(ZllmVocab *v) {
+    uint32_t cap = 1;
+    while (cap < (uint32_t)v->vocab_size * 2u) cap <<= 1;
+    v->ht_mask = cap - 1;
+    v->ht_ids  = (int *)malloc((size_t)cap * sizeof(int));
+    for (uint32_t i = 0; i < cap; i++) v->ht_ids[i] = -1;
+    for (int b = 0; b < 256; b++) v->byte_tok[b] = -1;
+
+    for (int tid = 0; tid < v->vocab_size; tid++) {
+        uint32_t s = v->offsets[tid];
+        uint32_t e = v->offsets[tid + 1];
+        uint32_t l = e - s;
+        if (l == 0) continue;
+        if (l == 1 && v->ranks[tid] >= 0 && v->byte_tok[v->bytes[s]] == -1) {
+            v->byte_tok[v->bytes[s]] = tid;
+        }
+        uint32_t slot = (uint32_t)(fnv1a_bytes(v->bytes + s, l) & v->ht_mask);
+        while (v->ht_ids[slot] != -1) {
+            int cur = v->ht_ids[slot];
+            uint32_t cs = v->offsets[cur], cl = v->offsets[cur + 1] - cs;
+            if (cl == l && memcmp(v->bytes + cs, v->bytes + s, l) == 0) break;
+            slot = (slot + 1) & v->ht_mask;
+        }
+        if (v->ht_ids[slot] == -1) v->ht_ids[slot] = tid;
+    }
+}
+
+static int vocab_lookup(const ZllmVocab *v, const uint8_t *data, size_t len) {
+    if (!v->ht_ids || len == 0) return -1;
+    uint32_t slot = (uint32_t)(fnv1a_bytes(data, len) & v->ht_mask);
+    while (v->ht_ids[slot] != -1) {
+        int cur = v->ht_ids[slot];
+        uint32_t cs = v->offsets[cur], cl = v->offsets[cur + 1] - cs;
+        if (cl == len && memcmp(v->bytes + cs, data, len) == 0) return cur;
+        slot = (slot + 1) & v->ht_mask;
+    }
+    return -1;
+}
+
+static int vocab_encode_bpe(const ZllmVocab *v, const char *text, int *out_ids, int max_out) {
+    size_t n_bytes = strlen(text);
+    if (n_bytes == 0 || max_out <= 0) return 0;
+
+    int n = 0;
+    for (size_t i = 0; i < n_bytes && n < max_out; i++) {
+        uint8_t b = (uint8_t)text[i];
+        int tid = v->byte_tok[b];
+        if (tid < 0) tid = vocab_lookup(v, &b, 1);
+        if (tid >= 0) out_ids[n++] = tid;
+    }
+
+    uint8_t merge_buf[512];
+    for (;;) {
+        int best_rank = 0x7FFFFFFF;
+        int best_idx  = -1;
+        int best_tid  = -1;
+
+        for (int i = 0; i + 1 < n; i++) {
+            uint32_t s0 = v->offsets[out_ids[i]],     l0 = v->offsets[out_ids[i] + 1] - s0;
+            uint32_t s1 = v->offsets[out_ids[i + 1]], l1 = v->offsets[out_ids[i + 1] + 1] - s1;
+            if (l0 + l1 > sizeof(merge_buf)) continue;
+            memcpy(merge_buf,      v->bytes + s0, l0);
+            memcpy(merge_buf + l0, v->bytes + s1, l1);
+            int tid = vocab_lookup(v, merge_buf, l0 + l1);
+            if (tid >= 0 && v->ranks[tid] >= 0 && v->ranks[tid] < best_rank) {
+                best_rank = v->ranks[tid];
+                best_idx  = i;
+                best_tid  = tid;
+            }
+        }
+        if (best_idx < 0) break;
+        out_ids[best_idx] = best_tid;
+        for (int i = best_idx + 1; i + 1 < n; i++) out_ids[i] = out_ids[i + 1];
+        n--;
+    }
+    return n;
+}
+
+static void vocab_print_token(const ZllmVocab *v, int tid) {
+    if (!v->bytes || !v->offsets || tid < 0 || tid >= v->vocab_size) return;
+    uint32_t s = v->offsets[tid], l = v->offsets[tid + 1] - s;
+    if (l > 0) fwrite(v->bytes + s, 1, l, stdout);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. Model Weight Pointers & SIMD Kernels (AVX-512 VPOPCNTDQ / AVX2 VPSHUFB) */
 /* -------------------------------------------------------------------------- */
 
 typedef struct {
     const int8_t   *q;
     const uint16_t *scales;
-    const uint16_t *fp16; /* non-NULL if stored in FP16 instead of INT8 */
-    const uint16_t *bias; /* optional FP16 bias (Qwen2.5 Q/K/V) */
+    const uint16_t *fp16;
+    const uint16_t *bias;
 } LinearWeight;
 
 typedef struct {
@@ -198,6 +304,9 @@ typedef struct {
     const uint16_t *embed_tokens;
     const float    *final_norm;
     const uint16_t *lm_head;
+    const uint8_t  *lm_screen_p0;
+    const uint16_t *lm_screen_sc;
+    ZllmVocab       vocab;
     LayerWeights   *layers;
 } ZllmModel;
 
@@ -260,13 +369,19 @@ static int zllm_model_bind(const ZllmMmap *m, ZllmModel *mdl) {
     mdl->embed_tokens = (const uint16_t *)find_tensor_ptr(m, "model.embed_tokens.weight", NULL);
     mdl->final_norm   = (const float *)find_tensor_ptr(m, "model.norm.weight", NULL);
     mdl->lm_head      = (const uint16_t *)find_tensor_ptr(m, "lm_head.weight", NULL);
-    if (!mdl->lm_head && mdl->cfg.tie_word_embeddings) {
-        mdl->lm_head = mdl->embed_tokens;
-    }
+    if (!mdl->lm_head && mdl->cfg.tie_word_embeddings) mdl->lm_head = mdl->embed_tokens;
     if (!mdl->embed_tokens || !mdl->final_norm || !mdl->lm_head) {
         fprintf(stderr, "zllm-run: missing embed_tokens / final_norm / lm_head\n");
         return -1;
     }
+
+    mdl->lm_screen_p0 = (const uint8_t *)find_tensor_ptr(m, "lm_head_screen.plane0", NULL);
+    mdl->lm_screen_sc = (const uint16_t *)find_tensor_ptr(m, "lm_head_screen.scales", NULL);
+
+    mdl->vocab.vocab_size = mdl->cfg.vocab_size;
+    mdl->vocab.bytes   = (const uint8_t *)find_tensor_ptr(m, "vocab.bytes", NULL);
+    mdl->vocab.offsets = (const uint32_t *)find_tensor_ptr(m, "vocab.offsets", NULL);
+    mdl->vocab.ranks   = (const int32_t *)find_tensor_ptr(m, "vocab.ranks", NULL);
 
     mdl->layers = (LayerWeights *)calloc((size_t)mdl->cfg.num_layers, sizeof(LayerWeights));
     for (int l = 0; l < mdl->cfg.num_layers; l++) {
@@ -297,7 +412,325 @@ static int zllm_model_bind(const ZllmMmap *m, ZllmModel *mdl) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4. Math Kernels (RMSNorm, INT8/FP16 GEMV, 3-Plane Bit-Plane GEMV, RoPE)    */
+/* 5. Dynamic ActPrecomp + AVX-512 VPOPCNTDQ / AVX2 VPSHUFB Bit-Plane Kernels */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    int       max_groups;
+#if ZLLM_HAS_AVX2
+    __m256i  *lut_lo;    /* [max_groups * 32] */
+    __m256i  *lut_hi;    /* [max_groups * 32] */
+#endif
+    uint64_t *act_bp;    /* [max_groups * 8 * 2] */
+    int32_t  *group_sum; /* [max_groups] */
+    float    *group_sc;  /* [max_groups] */
+} ActPrecompDyn;
+
+static void act_precomp_alloc(ActPrecompDyn *ap, int max_groups) {
+    ap->max_groups = max_groups;
+#if ZLLM_HAS_AVX2
+    ap->lut_lo = (__m256i *)zllm_aligned_alloc(64, (size_t)max_groups * 32 * sizeof(__m256i));
+    ap->lut_hi = (__m256i *)zllm_aligned_alloc(64, (size_t)max_groups * 32 * sizeof(__m256i));
+#endif
+    ap->act_bp    = (uint64_t *)zllm_aligned_alloc(64, (size_t)max_groups * 16 * sizeof(uint64_t));
+    ap->group_sum = (int32_t *)zllm_aligned_alloc(64, (size_t)max_groups * sizeof(int32_t));
+    ap->group_sc  = (float *)zllm_aligned_alloc(64, (size_t)max_groups * sizeof(float));
+}
+
+static void act_precomp_free(ActPrecompDyn *ap) {
+#if ZLLM_HAS_AVX2
+    zllm_aligned_free(ap->lut_lo);
+    zllm_aligned_free(ap->lut_hi);
+#endif
+    zllm_aligned_free(ap->act_bp);
+    zllm_aligned_free(ap->group_sum);
+    zllm_aligned_free(ap->group_sc);
+}
+
+static void act_precomp_build(const float *x, int K, ActPrecompDyn *ap) {
+    const int n_groups = K / 128;
+    for (int g = 0; g < n_groups; g++) {
+        const float *xg_f = x + g * 128;
+        float amax = 1e-8f;
+        for (int j = 0; j < 128; j++) {
+            float v = fabsf(xg_f[j]);
+            if (v > amax) amax = v;
+        }
+        float sc = amax / 127.0f;
+        float inv_sc = 127.0f / amax;
+        ap->group_sc[g] = sc;
+
+        int8_t xg[128];
+        int32_t gsum = 0;
+        for (int j = 0; j < 128; j++) {
+            int q = (int)lrintf(xg_f[j] * inv_sc);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            xg[j] = (int8_t)q;
+            gsum += q;
+        }
+        ap->group_sum[g] = gsum;
+
+#if ZLLM_HAS_AVX512_VPOPCNTDQ || !ZLLM_HAS_AVX2
+        uint64_t *bp = ap->act_bp + (size_t)g * 16;
+        memset(bp, 0, 16 * sizeof(uint64_t));
+        for (int j = 0; j < 128; j++) {
+            uint8_t ux = (uint8_t)xg[j];
+            int word = j >> 6;
+            uint64_t bitmask = 1ULL << (j & 63);
+            for (int b = 0; b < 8; b++) {
+                if (ux & (1u << b)) bp[b * 2 + word] |= bitmask;
+            }
+        }
+#endif
+#if ZLLM_HAS_AVX2 && !ZLLM_HAS_AVX512_VPOPCNTDQ
+        __m256i *llo = ap->lut_lo + (size_t)g * 32;
+        __m256i *lhi = ap->lut_hi + (size_t)g * 32;
+        for (int c = 0; c < 32; c++) {
+            int16_t a0 = xg[4 * c + 0], a1 = xg[4 * c + 1], a2 = xg[4 * c + 2], a3 = xg[4 * c + 3];
+            uint8_t lo_arr[16], hi_arr[16];
+            for (int mask = 0; mask < 16; mask++) {
+                int16_t val = 0;
+                if (mask & 1) val += a0;
+                if (mask & 2) val += a1;
+                if (mask & 4) val += a2;
+                if (mask & 8) val += a3;
+                uint16_t u = (uint16_t)val;
+                lo_arr[mask] = (uint8_t)(u & 0xFF);
+                hi_arr[mask] = (uint8_t)(u >> 8);
+            }
+            llo[c] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lo_arr));
+            lhi[c] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)hi_arr));
+        }
+#endif
+    }
+}
+
+static inline void plane_dot_simd(const uint8_t * restrict plane_256B,
+                                  const ActPrecompDyn * restrict ap, int g,
+                                  int32_t out16[16]) {
+    int32_t gsum = ap->group_sum[g];
+#if ZLLM_HAS_AVX512_VPOPCNTDQ
+    const uint64_t *w64 = (const uint64_t *)plane_256B;
+    const uint64_t *bp  = ap->act_bp + (size_t)g * 16;
+    __m512i w0 = _mm512_loadu_si512((const void *)(w64 +  0));
+    __m512i w1 = _mm512_loadu_si512((const void *)(w64 +  8));
+    __m512i w2 = _mm512_loadu_si512((const void *)(w64 + 16));
+    __m512i w3 = _mm512_loadu_si512((const void *)(w64 + 24));
+    __m512i acc0 = _mm512_setzero_si512(), acc1 = _mm512_setzero_si512();
+    __m512i acc2 = _mm512_setzero_si512(), acc3 = _mm512_setzero_si512();
+    for (int b = 0; b < 7; b++) {
+        __m512i ab = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)(bp + b * 2)));
+        acc0 = _mm512_add_epi64(acc0, _mm512_slli_epi64(_mm512_popcnt_epi64(_mm512_and_si512(w0, ab)), b));
+        acc1 = _mm512_add_epi64(acc1, _mm512_slli_epi64(_mm512_popcnt_epi64(_mm512_and_si512(w1, ab)), b));
+        acc2 = _mm512_add_epi64(acc2, _mm512_slli_epi64(_mm512_popcnt_epi64(_mm512_and_si512(w2, ab)), b));
+        acc3 = _mm512_add_epi64(acc3, _mm512_slli_epi64(_mm512_popcnt_epi64(_mm512_and_si512(w3, ab)), b));
+    }
+    {
+        __m512i ab = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)(bp + 14)));
+        acc0 = _mm512_sub_epi64(acc0, _mm512_slli_epi64(_mm512_popcnt_epi64(_mm512_and_si512(w0, ab)), 7));
+        acc1 = _mm512_sub_epi64(acc1, _mm512_slli_epi64(_mm512_popcnt_epi64(_mm512_and_si512(w1, ab)), 7));
+        acc2 = _mm512_sub_epi64(acc2, _mm512_slli_epi64(_mm512_popcnt_epi64(_mm512_and_si512(w2, ab)), 7));
+        acc3 = _mm512_sub_epi64(acc3, _mm512_slli_epi64(_mm512_popcnt_epi64(_mm512_and_si512(w3, ab)), 7));
+    }
+    int64_t t0[8], t1[8], t2[8], t3[8];
+    _mm512_storeu_si512((void *)t0, acc0); _mm512_storeu_si512((void *)t1, acc1);
+    _mm512_storeu_si512((void *)t2, acc2); _mm512_storeu_si512((void *)t3, acc3);
+    for (int i = 0; i < 4; i++) {
+        out16[0  + i] = 2 * (int32_t)(t0[2*i] + t0[2*i + 1]) - gsum;
+        out16[4  + i] = 2 * (int32_t)(t1[2*i] + t1[2*i + 1]) - gsum;
+        out16[8  + i] = 2 * (int32_t)(t2[2*i] + t2[2*i + 1]) - gsum;
+        out16[12 + i] = 2 * (int32_t)(t3[2*i] + t3[2*i + 1]) - gsum;
+    }
+#elif ZLLM_HAS_AVX2
+    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+    const __m256i *llo = ap->lut_lo + (size_t)g * 32;
+    const __m256i *lhi = ap->lut_hi + (size_t)g * 32;
+    __m256i acc16 = _mm256_setzero_si256();
+
+    __m128i r0  = _mm_loadu_si128((const __m128i *)(plane_256B +   0));
+    __m128i r1  = _mm_loadu_si128((const __m128i *)(plane_256B +  16));
+    __m128i r2  = _mm_loadu_si128((const __m128i *)(plane_256B +  32));
+    __m128i r3  = _mm_loadu_si128((const __m128i *)(plane_256B +  48));
+    __m128i r4  = _mm_loadu_si128((const __m128i *)(plane_256B +  64));
+    __m128i r5  = _mm_loadu_si128((const __m128i *)(plane_256B +  80));
+    __m128i r6  = _mm_loadu_si128((const __m128i *)(plane_256B +  96));
+    __m128i r7  = _mm_loadu_si128((const __m128i *)(plane_256B + 112));
+    __m128i r8  = _mm_loadu_si128((const __m128i *)(plane_256B + 128));
+    __m128i r9  = _mm_loadu_si128((const __m128i *)(plane_256B + 144));
+    __m128i r10 = _mm_loadu_si128((const __m128i *)(plane_256B + 160));
+    __m128i r11 = _mm_loadu_si128((const __m128i *)(plane_256B + 176));
+    __m128i r12 = _mm_loadu_si128((const __m128i *)(plane_256B + 192));
+    __m128i r13 = _mm_loadu_si128((const __m128i *)(plane_256B + 208));
+    __m128i r14 = _mm_loadu_si128((const __m128i *)(plane_256B + 224));
+    __m128i r15 = _mm_loadu_si128((const __m128i *)(plane_256B + 240));
+
+    __m128i a0 = _mm_unpacklo_epi8(r0, r1),   a1 = _mm_unpackhi_epi8(r0, r1);
+    __m128i a2 = _mm_unpacklo_epi8(r2, r3),   a3 = _mm_unpackhi_epi8(r2, r3);
+    __m128i a4 = _mm_unpacklo_epi8(r4, r5),   a5 = _mm_unpackhi_epi8(r4, r5);
+    __m128i a6 = _mm_unpacklo_epi8(r6, r7),   a7 = _mm_unpackhi_epi8(r6, r7);
+    __m128i a8 = _mm_unpacklo_epi8(r8, r9),   a9 = _mm_unpackhi_epi8(r8, r9);
+    __m128i a10 = _mm_unpacklo_epi8(r10, r11), a11 = _mm_unpackhi_epi8(r10, r11);
+    __m128i a12 = _mm_unpacklo_epi8(r12, r13), a13 = _mm_unpackhi_epi8(r12, r13);
+    __m128i a14 = _mm_unpacklo_epi8(r14, r15), a15 = _mm_unpackhi_epi8(r14, r15);
+
+    __m128i b0 = _mm_unpacklo_epi16(a0, a2),   b1 = _mm_unpackhi_epi16(a0, a2);
+    __m128i b2 = _mm_unpacklo_epi16(a1, a3),   b3 = _mm_unpackhi_epi16(a1, a3);
+    __m128i b4 = _mm_unpacklo_epi16(a4, a6),   b5 = _mm_unpackhi_epi16(a4, a6);
+    __m128i b6 = _mm_unpacklo_epi16(a5, a7),   b7 = _mm_unpackhi_epi16(a5, a7);
+    __m128i b8 = _mm_unpacklo_epi16(a8, a10),  b9 = _mm_unpackhi_epi16(a8, a10);
+    __m128i b10 = _mm_unpacklo_epi16(a9, a11), b11 = _mm_unpackhi_epi16(a9, a11);
+    __m128i b12 = _mm_unpacklo_epi16(a12, a14), b13 = _mm_unpackhi_epi16(a12, a14);
+    __m128i b14 = _mm_unpacklo_epi16(a13, a15), b15 = _mm_unpackhi_epi16(a13, a15);
+
+    __m128i c0 = _mm_unpacklo_epi32(b0, b4),   c1 = _mm_unpackhi_epi32(b0, b4);
+    __m128i c2 = _mm_unpacklo_epi32(b1, b5),   c3 = _mm_unpackhi_epi32(b1, b5);
+    __m128i c4 = _mm_unpacklo_epi32(b2, b6),   c5 = _mm_unpackhi_epi32(b2, b6);
+    __m128i c6 = _mm_unpacklo_epi32(b3, b7),   c7 = _mm_unpackhi_epi32(b3, b7);
+    __m128i c8 = _mm_unpacklo_epi32(b8, b12),  c9 = _mm_unpackhi_epi32(b8, b12);
+    __m128i c10 = _mm_unpacklo_epi32(b9, b13), c11 = _mm_unpackhi_epi32(b9, b13);
+    __m128i c12 = _mm_unpacklo_epi32(b10, b14), c13 = _mm_unpackhi_epi32(b10, b14);
+    __m128i c14 = _mm_unpacklo_epi32(b11, b15), c15 = _mm_unpackhi_epi32(b11, b15);
+
+    __m128i cols[16];
+    cols[0]  = _mm_unpacklo_epi64(c0, c8);   cols[1]  = _mm_unpackhi_epi64(c0, c8);
+    cols[2]  = _mm_unpacklo_epi64(c1, c9);   cols[3]  = _mm_unpackhi_epi64(c1, c9);
+    cols[4]  = _mm_unpacklo_epi64(c2, c10);  cols[5]  = _mm_unpackhi_epi64(c2, c10);
+    cols[6]  = _mm_unpacklo_epi64(c3, c11);  cols[7]  = _mm_unpackhi_epi64(c3, c11);
+    cols[8]  = _mm_unpacklo_epi64(c4, c12);  cols[9]  = _mm_unpackhi_epi64(c4, c12);
+    cols[10] = _mm_unpacklo_epi64(c5, c13);  cols[11] = _mm_unpackhi_epi64(c5, c13);
+    cols[12] = _mm_unpacklo_epi64(c6, c14);  cols[13] = _mm_unpackhi_epi64(c6, c14);
+    cols[14] = _mm_unpacklo_epi64(c7, c15);  cols[15] = _mm_unpackhi_epi64(c7, c15);
+
+    for (int cb = 0; cb < 16; cb++) {
+        __m256i v = _mm256_broadcastsi128_si256(cols[cb]);
+        __m256i nib_lo = _mm256_and_si256(v, mask_0f);
+        __m256i nib_hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
+
+        __m128i l0 = _mm256_castsi256_si128(_mm256_shuffle_epi8(llo[2 * cb], nib_lo));
+        __m128i h0 = _mm256_castsi256_si128(_mm256_shuffle_epi8(lhi[2 * cb], nib_lo));
+        acc16 = _mm256_add_epi16(acc16, _mm256_set_m128i(_mm_unpackhi_epi8(l0, h0), _mm_unpacklo_epi8(l0, h0)));
+
+        __m128i l1 = _mm256_castsi256_si128(_mm256_shuffle_epi8(llo[2 * cb + 1], nib_hi));
+        __m128i h1 = _mm256_castsi256_si128(_mm256_shuffle_epi8(lhi[2 * cb + 1], nib_hi));
+        acc16 = _mm256_add_epi16(acc16, _mm256_set_m128i(_mm_unpackhi_epi8(l1, h1), _mm_unpacklo_epi8(l1, h1)));
+    }
+    int16_t tmp[16];
+    _mm256_storeu_si256((__m256i *)tmp, acc16);
+    for (int i = 0; i < 16; i++) out16[i] = 2 * (int32_t)tmp[i] - gsum;
+#else
+    const uint64_t *w64 = (const uint64_t *)plane_256B;
+    const uint64_t *bp  = ap->act_bp + (size_t)g * 16;
+    for (int i = 0; i < 16; i++) {
+        uint64_t w_lo = w64[2 * i + 0], w_hi = w64[2 * i + 1];
+        int32_t acc = 0;
+        for (int b = 0; b < 7; b++) {
+            int c = __builtin_popcountll(w_lo & bp[b * 2]) + __builtin_popcountll(w_hi & bp[b * 2 + 1]);
+            acc += (c << b);
+        }
+        int c7 = __builtin_popcountll(w_lo & bp[14]) + __builtin_popcountll(w_hi & bp[15]);
+        acc -= (c7 << 7);
+        out16[i] = 2 * acc - gsum;
+    }
+#endif
+}
+
+typedef struct {
+    float score;
+    int   tile;
+} TileScore;
+
+static int cmp_ts_desc(const void *a, const void *b) {
+    float sa = ((const TileScore *)a)->score;
+    float sb = ((const TileScore *)b)->score;
+    return (sb > sa) - (sb < sa);
+}
+
+static void matvec_bitplane3_simd(
+    float *out,
+    const ActPrecompDyn *ap,
+    const BitPlaneWeight *bw,
+    int M,
+    int K,
+    float keep_ratio,
+    TileScore *ts_scratch
+) {
+    const int n_tiles  = M / 16;
+    const int n_groups = K / 128;
+
+    if (keep_ratio >= 0.999f) {
+        /* Dense 3-plane SIMD */
+        #pragma omp parallel for schedule(guided)
+        for (int t = 0; t < n_tiles; t++) {
+            float acc[16] = {0};
+            for (int g = 0; g < n_groups; g++) {
+                size_t tg = (size_t)t * (size_t)n_groups + (size_t)g;
+                int32_t d0[16], d1[16], d2[16];
+                plane_dot_simd(bw->plane0  + tg * 256,       ap, g, d0);
+                plane_dot_simd(bw->plane12 + tg * 512,       ap, g, d1);
+                plane_dot_simd(bw->plane12 + tg * 512 + 256, ap, g, d2);
+                const uint16_t *sc = bw->scales + tg * 16;
+                float xsc = ap->group_sc[g];
+                for (int r = 0; r < 16; r++) {
+                    acc[r] += zllm_fp16_to_fp32(sc[r]) * xsc * (float)(4 * d0[r] + 2 * d1[r] + d2[r]);
+                }
+            }
+            for (int r = 0; r < 16; r++) out[t * 16 + r] = acc[r];
+        }
+        return;
+    }
+
+    /* 2-Phase Tile-Sparse SIMD (matches csrc/bitplane_ffn.c & zllm.qat) */
+    #pragma omp parallel for schedule(guided)
+    for (int t = 0; t < n_tiles; t++) {
+        float acc[16] = {0};
+        for (int g = 0; g < n_groups; g++) {
+            size_t tg = (size_t)t * (size_t)n_groups + (size_t)g;
+            int32_t d0[16];
+            plane_dot_simd(bw->plane0 + tg * 256, ap, g, d0);
+            const uint16_t *sc = bw->scales + tg * 16;
+            float xsc = ap->group_sc[g];
+            for (int r = 0; r < 16; r++) {
+                acc[r] += zllm_fp16_to_fp32(sc[r]) * xsc * (float)(4 * d0[r]);
+            }
+        }
+        float mx = 0.0f;
+        for (int r = 0; r < 16; r++) {
+            out[t * 16 + r] = acc[r];
+            float a = fabsf(acc[r]);
+            if (a > mx) mx = a;
+        }
+        ts_scratch[t].score = mx;
+        ts_scratch[t].tile  = t;
+    }
+
+    qsort(ts_scratch, (size_t)n_tiles, sizeof(TileScore), cmp_ts_desc);
+    int k_keep = (int)lrintf((float)n_tiles * keep_ratio);
+    if (k_keep < 1) k_keep = 1;
+    if (k_keep > n_tiles) k_keep = n_tiles;
+
+    #pragma omp parallel for schedule(guided)
+    for (int idx = 0; idx < k_keep; idx++) {
+        int t = ts_scratch[idx].tile;
+        float acc[16];
+        for (int r = 0; r < 16; r++) acc[r] = out[t * 16 + r];
+        for (int g = 0; g < n_groups; g++) {
+            size_t tg = (size_t)t * (size_t)n_groups + (size_t)g;
+            int32_t d1[16], d2[16];
+            plane_dot_simd(bw->plane12 + tg * 512,       ap, g, d1);
+            plane_dot_simd(bw->plane12 + tg * 512 + 256, ap, g, d2);
+            const uint16_t *sc = bw->scales + tg * 16;
+            float xsc = ap->group_sc[g];
+            for (int r = 0; r < 16; r++) {
+                acc[r] += zllm_fp16_to_fp32(sc[r]) * xsc * (float)(2 * d1[r] + d2[r]);
+            }
+        }
+        for (int r = 0; r < 16; r++) out[t * 16 + r] = acc[r];
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 6. RMSNorm, INT8/FP16 Attention Linear, RoPE, & Screened lm_head           */
 /* -------------------------------------------------------------------------- */
 
 static void rmsnorm_fp32(float *out, const float *x, const float *w, int n, float eps) {
@@ -315,21 +748,14 @@ static void matvec_linear(float *out, const float *x, const LinearWeight *w, int
             float acc = 0.0f;
             int k = 0;
 #if ZLLM_HAS_AVX2
-            __m256 vacc0 = _mm256_setzero_ps();
-            __m256 vacc1 = _mm256_setzero_ps();
+            __m256 vacc0 = _mm256_setzero_ps(), vacc1 = _mm256_setzero_ps();
             for (; k + 15 < K; k += 16) {
                 __m128i q8 = _mm_loadu_si128((const __m128i *)(row + k));
-                __m256i i0 = _mm256_cvtepi8_epi32(q8);
-                __m256i i1 = _mm256_cvtepi8_epi32(_mm_srli_si128(q8, 8));
-                __m256 f0  = _mm256_cvtepi32_ps(i0);
-                __m256 f1  = _mm256_cvtepi32_ps(i1);
-                vacc0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(x + k), vacc0);
-                vacc1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(x + k + 8), vacc1);
+                vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8)), _mm256_loadu_ps(x + k), vacc0);
+                vacc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q8, 8))), _mm256_loadu_ps(x + k + 8), vacc1);
             }
             __m256 vsum = _mm256_add_ps(vacc0, vacc1);
-            __m128 lo = _mm256_castps256_ps128(vsum);
-            __m128 hi = _mm256_extractf128_ps(vsum, 1);
-            __m128 s4 = _mm_add_ps(lo, hi);
+            __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
             s4 = _mm_hadd_ps(s4, s4);
             s4 = _mm_hadd_ps(s4, s4);
             acc = _mm_cvtss_f32(s4);
@@ -351,93 +777,6 @@ static void matvec_linear(float *out, const float *x, const LinearWeight *w, int
     }
 }
 
-/*
- * Fast 3-Plane Dyadic Bit-Plane GEMV matching `csrc/bitplane_ffn.c`:
- *   Weight levels: {-7, -5, -3, -1, +1, +3, +5, +7} * scale
- *   = scale * (4*(2*p0 - 1) + 2*(2*p1 - 1) + 1*(2*p2 - 1))
- *   = scale * (8*dot(p0,x) + 4*dot(p1,x) + 2*dot(p2,x) - 7*sum(x))
- *
- * Using 4-bit LUT over pre-summed nibble activations (16 floats per 4-elem block)
- * gives O(K/4) scalar adds per plane with zero bit-unpacking branches!
- */
-static void matvec_bitplane3(
-    float *out,
-    const float *x,
-    const BitPlaneWeight *bw,
-    int M,
-    int K,
-    float *nib_lut_scratch, /* [K/4 * 16] floats */
-    float *grp_sum_scratch  /* [K/128] floats */
-) {
-    const int n_tiles  = M / 16;
-    const int n_groups = K / 128;
-    const int n_nib    = K / 4;
-
-    /* Precompute 16-entry nibble LUT for every 4 elements of x (amortized across all M rows!) */
-    for (int nb = 0; nb < n_nib; nb++) {
-        const float a0 = x[nb * 4 + 0];
-        const float a1 = x[nb * 4 + 1];
-        const float a2 = x[nb * 4 + 2];
-        const float a3 = x[nb * 4 + 3];
-        float *lut = nib_lut_scratch + (size_t)nb * 16;
-        lut[0]  = 0.0f;
-        lut[1]  = a0;
-        lut[2]  = a1;
-        lut[3]  = a0 + a1;
-        lut[4]  = a2;
-        lut[5]  = a2 + a0;
-        lut[6]  = a2 + a1;
-        lut[7]  = a2 + a0 + a1;
-        lut[8]  = a3;
-        lut[9]  = a3 + a0;
-        lut[10] = a3 + a1;
-        lut[11] = a3 + a0 + a1;
-        lut[12] = a3 + a2;
-        lut[13] = a3 + a2 + a0;
-        lut[14] = a3 + a2 + a1;
-        lut[15] = a3 + a2 + a0 + a1;
-    }
-    for (int g = 0; g < n_groups; g++) {
-        float s = 0.0f;
-        const float *xg = x + g * 128;
-        for (int i = 0; i < 128; i++) s += xg[i];
-        grp_sum_scratch[g] = s;
-    }
-
-    #pragma omp parallel for schedule(static)
-    for (int t = 0; t < n_tiles; t++) {
-        float acc[16];
-        for (int r = 0; r < 16; r++) acc[r] = 0.0f;
-
-        for (int g = 0; g < n_groups; g++) {
-            const size_t tg = (size_t)t * (size_t)n_groups + (size_t)g;
-            const uint8_t  *p0_base  = bw->plane0  + tg * 256;
-            const uint8_t  *p12_base = bw->plane12 + tg * 512;
-            const uint16_t *sc_base  = bw->scales  + tg * 16;
-            const float    *lut_g    = nib_lut_scratch + (size_t)g * 32 * 16;
-            const float     gsum7    = 7.0f * grp_sum_scratch[g];
-
-            for (int r = 0; r < 16; r++) {
-                const uint8_t *r0 = p0_base  + r * 16;
-                const uint8_t *r1 = p12_base + r * 16;
-                const uint8_t *r2 = p12_base + (16 + r) * 16;
-                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
-                for (int b = 0; b < 16; b++) {
-                    const float *l_lo = lut_g + (size_t)(b * 2) * 16;
-                    const float *l_hi = lut_g + (size_t)(b * 2 + 1) * 16;
-                    uint8_t b0 = r0[b], b1 = r1[b], b2 = r2[b];
-                    d0 += l_lo[b0 & 0x0F] + l_hi[b0 >> 4];
-                    d1 += l_lo[b1 & 0x0F] + l_hi[b1 >> 4];
-                    d2 += l_lo[b2 & 0x0F] + l_hi[b2 >> 4];
-                }
-                float sc = zllm_fp16_to_fp32(sc_base[r]);
-                acc[r] += sc * (8.0f * d0 + 4.0f * d1 + 2.0f * d2 - gsum7);
-            }
-        }
-        for (int r = 0; r < 16; r++) out[t * 16 + r] = acc[r];
-    }
-}
-
 static void apply_rope_vec(float *vec, int n_heads, int head_dim, int pos, float rope_theta) {
     const int half = head_dim / 2;
     for (int i = 0; i < half; i++) {
@@ -446,82 +785,156 @@ static void apply_rope_vec(float *vec, int n_heads, int head_dim, int pos, float
         float c = cosf(angle), s = sinf(angle);
         for (int h = 0; h < n_heads; h++) {
             float *vh = vec + h * head_dim;
-            float x1 = vh[i];
-            float x2 = vh[i + half];
+            float x1 = vh[i], x2 = vh[i + half];
             vh[i]        = x1 * c - x2 * s;
             vh[i + half] = x2 * c + x1 * s;
         }
     }
 }
 
-static int lm_head_argmax_fp16(const float *x, const uint16_t *emb, int V, int D) {
+static inline float dot_fp16_row(const uint16_t *row, const float *x, int D) {
+    float acc = 0.0f;
+    int k = 0;
+#if ZLLM_HAS_AVX2 && defined(__F16C__)
+    __m256 vacc0 = _mm256_setzero_ps(), vacc1 = _mm256_setzero_ps();
+    for (; k + 15 < D; k += 16) {
+        __m256 f0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(row + k)));
+        __m256 f1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(row + k + 8)));
+        vacc0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(x + k), vacc0);
+        vacc1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(x + k + 8), vacc1);
+    }
+    __m256 vsum = _mm256_add_ps(vacc0, vacc1);
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+    s4 = _mm_hadd_ps(s4, s4);
+    s4 = _mm_hadd_ps(s4, s4);
+    acc = _mm_cvtss_f32(s4);
+#endif
+    for (; k < D; k++) acc += zllm_fp16_to_fp32(row[k]) * x[k];
+    return acc;
+}
+
+static int lm_head_argmax_full(const float *x, const uint16_t *emb, int V, int D) {
     float best_val = -1e30f;
     int   best_id  = 0;
-
     #pragma omp parallel
     {
         float local_val = -1e30f;
         int   local_id  = 0;
         #pragma omp for schedule(static) nowait
         for (int v = 0; v < V; v++) {
-            const uint16_t *row = emb + (size_t)v * (size_t)D;
-            float acc = 0.0f;
-            int k = 0;
-#if ZLLM_HAS_AVX2 && defined(__F16C__)
-            __m256 vacc0 = _mm256_setzero_ps();
-            __m256 vacc1 = _mm256_setzero_ps();
-            for (; k + 15 < D; k += 16) {
-                __m256 f0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(row + k)));
-                __m256 f1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(row + k + 8)));
-                vacc0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(x + k), vacc0);
-                vacc1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(x + k + 8), vacc1);
-            }
-            __m256 vsum = _mm256_add_ps(vacc0, vacc1);
-            __m128 lo = _mm256_castps256_ps128(vsum);
-            __m128 hi = _mm256_extractf128_ps(vsum, 1);
-            __m128 s4 = _mm_add_ps(lo, hi);
-            s4 = _mm_hadd_ps(s4, s4);
-            s4 = _mm_hadd_ps(s4, s4);
-            acc = _mm_cvtss_f32(s4);
-#endif
-            for (; k < D; k++) acc += zllm_fp16_to_fp32(row[k]) * x[k];
-            if (acc > local_val) {
-                local_val = acc;
-                local_id  = v;
+            float acc = dot_fp16_row(emb + (size_t)v * (size_t)D, x, D);
+            if (acc > local_val) { local_val = acc; local_id = v; }
+        }
+        #pragma omp critical
+        {
+            if (local_val > best_val) { best_val = local_val; best_id = local_id; }
+        }
+    }
+    return best_id;
+}
+
+static int lm_head_argmax_screened(
+    const float *x,
+    const ZllmModel *mdl,
+    ActPrecompDyn *ap,
+    TileScore *ts,
+    int m_tiles,
+    int pin_tokens
+) {
+    const int V = mdl->cfg.vocab_size;
+    const int D = mdl->cfg.hidden_size;
+    if (!mdl->lm_screen_p0 || !mdl->lm_screen_sc || V % 16 != 0 || D % 128 != 0 || m_tiles <= 0) {
+        return lm_head_argmax_full(x, mdl->lm_head, V, D);
+    }
+
+    const int n_tiles  = V / 16;
+    const int n_groups = D / 128;
+    act_precomp_build(x, D, ap);
+
+    /* Stage 1: 1-bit Plane-0 screening across all V/16 tiles (~32 MiB vs 467 MiB) */
+    #pragma omp parallel for schedule(guided)
+    for (int t = 0; t < n_tiles; t++) {
+        float acc[16] = {0};
+        for (int g = 0; g < n_groups; g++) {
+            size_t tg = (size_t)t * (size_t)n_groups + (size_t)g;
+            int32_t d0[16];
+            plane_dot_simd(mdl->lm_screen_p0 + tg * 256, ap, g, d0);
+            const uint16_t *sc = mdl->lm_screen_sc + tg * 16;
+            float xsc = ap->group_sc[g];
+            for (int r = 0; r < 16; r++) acc[r] += zllm_fp16_to_fp32(sc[r]) * xsc * (float)d0[r];
+        }
+        float mx = -1e30f;
+        for (int r = 0; r < 16; r++) if (acc[r] > mx) mx = acc[r];
+        ts[t].score = mx;
+        ts[t].tile  = t;
+    }
+
+    qsort(ts, (size_t)n_tiles, sizeof(TileScore), cmp_ts_desc);
+    int k_tiles = (m_tiles < n_tiles) ? m_tiles : n_tiles;
+    int pin_end = (pin_tokens < V) ? pin_tokens : V;
+
+    /* Stage 2: Exact FP16 refinement ONLY on top-M tiles + pinned hot tokens 0..pin_end-1 */
+    float best_val = -1e30f;
+    int   best_id  = 0;
+    #pragma omp parallel
+    {
+        float lv = -1e30f;
+        int   li = 0;
+        #pragma omp for schedule(guided) nowait
+        for (int v = 0; v < pin_end; v++) {
+            float acc = dot_fp16_row(mdl->lm_head + (size_t)v * (size_t)D, x, D);
+            if (acc > lv) { lv = acc; li = v; }
+        }
+        #pragma omp for schedule(guided) nowait
+        for (int idx = 0; idx < k_tiles; idx++) {
+            int row_base = ts[idx].tile * 16;
+            if (row_base + 15 < pin_end) continue;
+            for (int r = 0; r < 16; r++) {
+                int v = row_base + r;
+                if (v < pin_end) continue;
+                float acc = dot_fp16_row(mdl->lm_head + (size_t)v * (size_t)D, x, D);
+                if (acc > lv) { lv = acc; li = v; }
             }
         }
         #pragma omp critical
         {
-            if (local_val > best_val) {
-                best_val = local_val;
-                best_id  = local_id;
-            }
+            if (lv > best_val) { best_val = lv; best_id = li; }
         }
     }
     return best_id;
 }
 
 /* -------------------------------------------------------------------------- */
-/* 5. Runtime State & Full Forward Step                                       */
+/* 7. Runtime State & Full Forward Step                                       */
 /* -------------------------------------------------------------------------- */
 
 typedef struct {
-    int    max_seq;
-    float *x, *xb, *xb2;
-    float *q, *k, *v, *att_scores;
-    float *hb, *hb2;
-    float *nib_lut;
-    float *grp_sum;
-    float *key_cache;   /* [L, max_seq, kv_dim] */
-    float *value_cache; /* [L, max_seq, kv_dim] */
+    int            max_seq;
+    float          keep_ratio;
+    int            lm_tiles;
+    int            pin_tokens;
+    float         *x, *xb, *xb2;
+    float         *q, *k, *v, *att_scores;
+    float         *hb, *hb2;
+    ActPrecompDyn  ap;
+    TileScore     *ts;
+    float         *key_cache;
+    float         *value_cache;
 } RunState;
 
-static void run_state_alloc(RunState *s, const ZllmConfig *c, int max_seq) {
+static void run_state_alloc(RunState *s, const ZllmConfig *c, int max_seq,
+                            float keep_ratio, int lm_tiles, int pin_tokens) {
     int D = c->hidden_size;
     int F = c->intermediate_size;
     int kv_dim = c->num_kv_heads * c->head_dim;
-    int max_k = (D > F) ? D : F;
+    int max_k  = (D > F) ? D : F;
+    int max_tiles = (c->vocab_size / 16 > F / 16) ? (c->vocab_size / 16) : (F / 16);
+    if (max_tiles < 16) max_tiles = 16;
+
     s->max_seq     = max_seq;
+    s->keep_ratio  = keep_ratio;
+    s->lm_tiles    = lm_tiles;
+    s->pin_tokens  = pin_tokens;
     s->x           = (float *)zllm_aligned_alloc(64, (size_t)D * sizeof(float));
     s->xb          = (float *)zllm_aligned_alloc(64, (size_t)D * sizeof(float));
     s->xb2         = (float *)zllm_aligned_alloc(64, (size_t)D * sizeof(float));
@@ -531,8 +944,8 @@ static void run_state_alloc(RunState *s, const ZllmConfig *c, int max_seq) {
     s->att_scores  = (float *)zllm_aligned_alloc(64, (size_t)c->num_heads * (size_t)max_seq * sizeof(float));
     s->hb          = (float *)zllm_aligned_alloc(64, (size_t)F * sizeof(float));
     s->hb2         = (float *)zllm_aligned_alloc(64, (size_t)F * sizeof(float));
-    s->nib_lut     = (float *)zllm_aligned_alloc(64, (size_t)(max_k / 4) * 16 * sizeof(float));
-    s->grp_sum     = (float *)zllm_aligned_alloc(64, (size_t)(max_k / 128 + 1) * sizeof(float));
+    act_precomp_alloc(&s->ap, max_k / 128 + 1);
+    s->ts          = (TileScore *)zllm_aligned_alloc(64, (size_t)max_tiles * sizeof(TileScore));
     s->key_cache   = (float *)zllm_aligned_alloc(64, (size_t)c->num_layers * (size_t)max_seq * (size_t)kv_dim * sizeof(float));
     s->value_cache = (float *)zllm_aligned_alloc(64, (size_t)c->num_layers * (size_t)max_seq * (size_t)kv_dim * sizeof(float));
 }
@@ -547,8 +960,8 @@ static void run_state_free(RunState *s) {
     zllm_aligned_free(s->att_scores);
     zllm_aligned_free(s->hb);
     zllm_aligned_free(s->hb2);
-    zllm_aligned_free(s->nib_lut);
-    zllm_aligned_free(s->grp_sum);
+    act_precomp_free(&s->ap);
+    zllm_aligned_free(s->ts);
     zllm_aligned_free(s->key_cache);
     zllm_aligned_free(s->value_cache);
 }
@@ -578,12 +991,9 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
         apply_rope_vec(s->k, c->num_kv_heads, c->head_dim, pos, c->rope_theta);
 
         size_t layer_off = (size_t)l * (size_t)s->max_seq * (size_t)kv_dim;
-        float *kc_pos = s->key_cache   + layer_off + (size_t)pos * (size_t)kv_dim;
-        float *vc_pos = s->value_cache + layer_off + (size_t)pos * (size_t)kv_dim;
-        memcpy(kc_pos, s->k, (size_t)kv_dim * sizeof(float));
-        memcpy(vc_pos, s->v, (size_t)kv_dim * sizeof(float));
+        memcpy(s->key_cache   + layer_off + (size_t)pos * (size_t)kv_dim, s->k, (size_t)kv_dim * sizeof(float));
+        memcpy(s->value_cache + layer_off + (size_t)pos * (size_t)kv_dim, s->v, (size_t)kv_dim * sizeof(float));
 
-        /* Multi-head GQA causal attention */
         #pragma omp parallel for schedule(static)
         for (int h = 0; h < c->num_heads; h++) {
             const float *qh = s->q + h * c->head_dim;
@@ -600,10 +1010,7 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
                 if (dot > max_s) max_s = dot;
             }
             float sum_e = 0.0f;
-            for (int t = 0; t <= pos; t++) {
-                att[t] = expf(att[t] - max_s);
-                sum_e += att[t];
-            }
+            for (int t = 0; t <= pos; t++) { att[t] = expf(att[t] - max_s); sum_e += att[t]; }
             float inv_e = 1.0f / sum_e;
             for (int t = 0; t <= pos; t++) att[t] *= inv_e;
 
@@ -619,41 +1026,66 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
         matvec_linear(s->xb2, s->xb, &lw->wo, D, q_dim);
         for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
 
-        /* SwiGLU FFN with zLLM 3-Plane Bit-Plane weights */
+        /* SwiGLU FFN with AVX-512 VPOPCNTDQ / AVX2 VPSHUFB Bit-Plane Kernels */
         rmsnorm_fp32(s->xb, s->x, lw->post_norm, D, c->rms_norm_eps);
-        matvec_bitplane3(s->hb,  s->xb, &lw->w_gate, F, D, s->nib_lut, s->grp_sum);
-        matvec_bitplane3(s->hb2, s->xb, &lw->w_up,   F, D, s->nib_lut, s->grp_sum);
+        act_precomp_build(s->xb, D, &s->ap); /* amortized once across gate_proj + up_proj! */
+        matvec_bitplane3_simd(s->hb,  &s->ap, &lw->w_gate, F, D, s->keep_ratio, s->ts);
+        matvec_bitplane3_simd(s->hb2, &s->ap, &lw->w_up,   F, D, s->keep_ratio, s->ts);
         for (int i = 0; i < F; i++) {
             float g = s->hb[i];
             s->hb[i] = (g / (1.0f + expf(-g))) * s->hb2[i];
         }
-        matvec_bitplane3(s->xb2, s->hb, &lw->w_down, D, F, s->nib_lut, s->grp_sum);
+        act_precomp_build(s->hb, F, &s->ap);
+        matvec_bitplane3_simd(s->xb2, &s->ap, &lw->w_down, D, F, s->keep_ratio, s->ts);
         for (int i = 0; i < D; i++) s->x[i] += s->xb2[i];
     }
 
     if (!compute_logits) return -1;
     rmsnorm_fp32(s->xb, s->x, mdl->final_norm, D, c->rms_norm_eps);
-    return lm_head_argmax_fp16(s->xb, mdl->lm_head, c->vocab_size, D);
+    return lm_head_argmax_screened(s->xb, mdl, &s->ap, s->ts, s->lm_tiles, s->pin_tokens);
 }
 
 /* -------------------------------------------------------------------------- */
-/* 6. Standalone CLI (`zllm-run`)                                             */
+/* 8. Standalone CLI (`zllm-run`)                                             */
 /* -------------------------------------------------------------------------- */
+
+static const char *detect_simd_name(void) {
+#if ZLLM_HAS_AVX512_VPOPCNTDQ
+    return "AVX-512 VPOPCNTDQ";
+#elif ZLLM_HAS_AVX2
+    return "AVX2 VPSHUFB";
+#else
+    return "Portable Scalar";
+#endif
+}
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <model.zllm> [--tokens \"1,2,3\"] [--steps 16] [--threads 0]\n", argv[0]);
+        fprintf(stderr,
+                "Usage: %s <model.zllm> [--prompt \"Hello\"] [--chat] [--tokens \"1,2,3\"] "
+                "[--steps 16] [--threads 0] [--keep-ratio 1.0] [--lm-tiles 512] [--pin-tokens 8192]\n",
+                argv[0]);
         return 1;
     }
-    const char *model_path = argv[1];
-    const char *tokens_str = "1";
-    int steps   = 16;
-    int threads = 0;
+    const char *model_path  = argv[1];
+    const char *prompt_text = NULL;
+    const char *tokens_str  = NULL;
+    int   use_chat   = 0;
+    int   steps      = 16;
+    int   threads    = 0;
+    float keep_ratio = 1.0f;
+    int   lm_tiles   = 512;
+    int   pin_tokens = 8192;
 
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens_str = argv[++i];
+        if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_text = argv[++i];
+        else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens_str = argv[++i];
+        else if (strcmp(argv[i], "--chat") == 0) use_chat = 1;
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--keep-ratio") == 0 && i + 1 < argc) keep_ratio = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--lm-tiles") == 0 && i + 1 < argc) lm_tiles = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--pin-tokens") == 0 && i + 1 < argc) pin_tokens = atoi(argv[++i]);
     }
 #ifdef _OPENMP
     if (threads > 0) omp_set_num_threads(threads);
@@ -672,26 +1104,54 @@ int main(int argc, char **argv) {
     }
     double open_ms = zllm_now_ms() - t_open0;
 
-    /* Parse comma-separated prompt token IDs */
     int prompt[4096];
     int n_prompt = 0;
-    const char *p = tokens_str;
-    while (*p && n_prompt < 4096) {
-        char *endp = NULL;
-        long id = strtol(p, &endp, 10);
-        if (endp == p) break;
-        prompt[n_prompt++] = (int)id;
-        p = (*endp == ',') ? endp + 1 : endp;
+
+    if (prompt_text) {
+        if (!mdl.vocab.bytes || !mdl.vocab.offsets || !mdl.vocab.ranks) {
+            fprintf(stderr, "zllm-run: --prompt requires embedded vocab tables (re-export with zllm convert v0.7+)\n");
+            free(mdl.layers);
+            zllm_mmap_close(&mm);
+            return 1;
+        }
+        vocab_build_hash(&mdl.vocab);
+        if (use_chat) {
+            int im_start = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_start|>", 12);
+            int im_end   = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10);
+            if (im_start >= 0 && im_end >= 0) {
+                prompt[n_prompt++] = im_start;
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "user\n", prompt + n_prompt, 4096 - n_prompt);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, prompt_text, prompt + n_prompt, 4096 - n_prompt);
+                prompt[n_prompt++] = im_end;
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "\n", prompt + n_prompt, 4096 - n_prompt);
+                prompt[n_prompt++] = im_start;
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "assistant\n", prompt + n_prompt, 4096 - n_prompt);
+            } else {
+                n_prompt = vocab_encode_bpe(&mdl.vocab, prompt_text, prompt, 4096);
+            }
+        } else {
+            n_prompt = vocab_encode_bpe(&mdl.vocab, prompt_text, prompt, 4096);
+        }
+    } else if (tokens_str) {
+        const char *p = tokens_str;
+        while (*p && n_prompt < 4096) {
+            char *endp = NULL;
+            long id = strtol(p, &endp, 10);
+            if (endp == p) break;
+            prompt[n_prompt++] = (int)id;
+            p = (*endp == ',') ? endp + 1 : endp;
+        }
     }
     if (n_prompt == 0) { prompt[0] = 1; n_prompt = 1; }
 
     int max_seq = n_prompt + steps + 16;
     RunState state;
-    run_state_alloc(&state, &mdl.cfg, max_seq);
+    run_state_alloc(&state, &mdl.cfg, max_seq, keep_ratio, lm_tiles, pin_tokens);
 
-    printf("[zllm-run] Model: %s | L=%d D=%d F=%d H=%d/%d V=%d | threads=%d | mmap=%.2f ms\n",
-           model_path, mdl.cfg.num_layers, mdl.cfg.hidden_size, mdl.cfg.intermediate_size,
+    printf("[zllm-run] ISA=%s | L=%d D=%d F=%d H=%d/%d V=%d | keep=%.2f | lm_screen=%s | threads=%d | mmap=%.2f ms\n",
+           detect_simd_name(), mdl.cfg.num_layers, mdl.cfg.hidden_size, mdl.cfg.intermediate_size,
            mdl.cfg.num_heads, mdl.cfg.num_kv_heads, mdl.cfg.vocab_size,
+           keep_ratio, (mdl.lm_screen_p0 && lm_tiles > 0) ? "on" : "off",
            omp_get_max_threads(), open_ms);
 
     double t_pref0 = zllm_now_ms();
@@ -703,7 +1163,14 @@ int main(int argc, char **argv) {
 
     int gen_ids[2048];
     int n_gen = 0;
-    if (steps > 0) gen_ids[n_gen++] = next_tok;
+    if (steps > 0) {
+        gen_ids[n_gen++] = next_tok;
+        if (prompt_text) {
+            printf("OUTPUT: ");
+            vocab_print_token(&mdl.vocab, next_tok);
+            fflush(stdout);
+        }
+    }
 
     double t_dec0 = zllm_now_ms();
     int pos = n_prompt;
@@ -711,8 +1178,13 @@ int main(int argc, char **argv) {
         if (mdl.cfg.eos_token_id >= 0 && next_tok == mdl.cfg.eos_token_id) break;
         next_tok = forward_token(&mdl, &state, next_tok, pos++, 1);
         gen_ids[n_gen++] = next_tok;
+        if (prompt_text) {
+            vocab_print_token(&mdl.vocab, next_tok);
+            fflush(stdout);
+        }
     }
     double dec_ms = zllm_now_ms() - t_dec0;
+    if (prompt_text && n_gen > 0) printf("\n");
 
     double dec_tok_s = (n_gen > 1 && dec_ms > 0.0) ? ((double)(n_gen - 1) * 1000.0 / dec_ms) : 0.0;
     printf("[zllm-run] Prefill: %d tok in %.1f ms (%.2f tok/s) | Decode: %d tok in %.1f ms (%.2f tok/s)\n",
@@ -723,6 +1195,7 @@ int main(int argc, char **argv) {
     printf("\n");
 
     run_state_free(&state);
+    free(mdl.vocab.ht_ids);
     free(mdl.layers);
     zllm_mmap_close(&mm);
     return 0;

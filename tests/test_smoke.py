@@ -427,12 +427,13 @@ def test_standalone_c_zllm_run_binary(tmp_path: Path) -> None:
         attn_dtype="int8",
     )
     proc = subprocess.run(
-        [str(bin_path), str(model_file), "--tokens", "1,2,3", "--steps", "6", "--threads", "2"],
+        [str(bin_path), str(model_file), "--tokens", "1,2,3", "--steps", "6", "--threads", "2", "--keep-ratio", "0.25"],
         capture_output=True,
         text=True,
         check=True,
     )
-    assert "[zllm-run] Model:" in proc.stdout
+    assert "[zllm-run] ISA=" in proc.stdout
+    assert "lm_screen=on" in proc.stdout
     tok_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("TOKENS:")][0]
     ids = [int(x) for x in tok_line.replace("TOKENS:", "").strip().split(",")]
     assert len(ids) == 6

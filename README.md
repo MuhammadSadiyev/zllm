@@ -109,15 +109,15 @@ zllm ask ./idx "Compare Project Aegis and Project Borealis." --top-k 2
 zllm convert Qwen/Qwen2.5-1.5B-Instruct --out qwen2.5-1.5b.zllm
 zllm inspect qwen2.5-1.5b.zllm
 
-# 5. Run the standalone zero-dependency C engine (299 KB binary, no Python/PyTorch/llama.cpp)
-./build/zllm-run qwen2.5-1.5b.zllm --tokens "151644,8948,198" --steps 16 --threads 12
+# 5. Run the standalone zero-dependency C engine (318 KB binary, no Python/PyTorch/llama.cpp)
+./build/zllm-run qwen2.5-1.5b.zllm --prompt "What is the capital of France?" --chat --steps 16 --threads 12 --keep-ratio 0.25 --lm-tiles 256 --pin-tokens 4096
 ```
 
 ---
 
-## Current Limitations & Roadmap (`v0.6` → `v1.0`)
+## Current Limitations & Roadmap (`v0.7` → `v1.0`)
 
-`zLLM` now includes a **standalone zero-dependency C11 + OpenMP runtime (`build/zllm-run`, 299 KB)** that directly `mmap`s `.zllm` v1 models (`20.7 ms` open, `15.79 tok/s` end-to-end 1.5B CPU decode on Intel i5-13420H before AVX2/AVX-512 `VPSHUFB`/`VPOPCNTDQ` + `lm_head` screening fusion), alongside the `zllm index` / `zllm ask` / `zllm serve` / `zllm convert` / `zllm inspect` CLI (`pytorch` + `llama-cpp` CPU/GPU backends, OpenAI-compatible HTTP API, and `k > 1` RoPE-shifted KV composition). Specific caveats measured in our benchmarks:
+`zLLM` now includes a **standalone zero-dependency C11 + OpenMP + SIMD runtime (`build/zllm-run`, 318 KB)** that directly `mmap`s `.zllm` v1 models (`1,062 MiB` for `Qwen2.5-1.5B` with tied-embedding dedup, embedded BPE tokenizer, and `lm_head` Plane-0 screening) and reaches **`40.96 tok/s` end-to-end 1.5B CPU decode** on an Intel Core i5-13420H (12t AVX2 `VPSHUFB` + `lm_head` screening, matching/surpassing `llama.cpp b13717 Q4_K_M` at `39.49 tok/s` on the same CPU; coherent 3-bit output requires QAT-calibrated weights), alongside `zllm index` / `zllm ask` / `zllm serve` / `zllm convert` / `zllm inspect`. Specific caveats measured in our benchmarks:
 
 - **`lm_head` Screening Tail Distribution (`D_KL`):** Base `M = 512` Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) with mean Top-50 `D_KL = 0.0926`. Enabling the **pinned top-8,192 BPE hot-token cache** (`--pin-tokens 8192`) cuts mean Top-50 `D_KL` to **`0.0436`** (`< 0.05`) with **99.50% Top-1 / 98.70% Top-5** (BF16 Stage-2) while still skipping **85.63% DRAM** (`67.08 MB`, `INT8 W8A16`).
 - **Multi-Document (`k > 1`) KV Composition (`v0.4`):** `zllm.kv_compose` composes multiple independently precomputed C2 pages in `< 1 ms` using exact abelian RoPE shifting (`R(delta) @ R(p) = R(p + delta)`) while preserving page 0's 4 BF16 attention sinks and stripping duplicate system prefixes. Selective CacheBlend boundary recomputation for tightly cross-dependent chunks and `llama.cpp` multi-slot composition are next on the roadmap.

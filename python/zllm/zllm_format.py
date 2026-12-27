@@ -48,6 +48,91 @@ def _align64(n: int, align: int = ZLLM_ALIGN) -> int:
     return ((n + align - 1) // align) * align
 
 
+def _gpt2_bytes_to_unicode() -> Dict[int, str]:
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, [chr(c) for c in cs]))
+
+
+def _decode_gpt2_token_to_bytes(tok_str: str, u2b: Dict[str, int]) -> bytes:
+    out = bytearray()
+    for ch in tok_str:
+        if ch in u2b:
+            out.append(u2b[ch])
+        else:
+            out.extend(ch.encode("utf-8"))
+    return bytes(out)
+
+
+def build_compact_vocab_blobs(tokenizer_json_bytes: bytes, vocab_size: int) -> Tuple[bytes, bytes, bytes]:
+    """
+    Build zero-parse binary vocab tables for standalone C BPE encode/decode:
+      - `vocab.bytes`:   concatenated raw UTF-8 bytes of tokens 0..vocab_size-1
+      - `vocab.offsets`: uint32[vocab_size + 1] byte offsets into `vocab.bytes`
+      - `vocab.ranks`:   int32[vocab_size] BPE merge rank (lower = higher merge priority;
+                         -1 for special/unmergeable tokens)
+    """
+    tj = json.loads(tokenizer_json_bytes.decode("utf-8"))
+    model_obj = tj.get("model", {})
+    vocab_map: Dict[str, int] = model_obj.get("vocab", {})
+    added_tokens = tj.get("added_tokens", [])
+
+    b2u = _gpt2_bytes_to_unicode()
+    u2b = {v: k for k, v in b2u.items()}
+
+    id_to_raw: List[bytes] = [b""] * vocab_size
+    special_ids = set()
+    for tok_str, tid in vocab_map.items():
+        if 0 <= int(tid) < vocab_size:
+            id_to_raw[int(tid)] = _decode_gpt2_token_to_bytes(tok_str, u2b)
+    for item in added_tokens:
+        tid = int(item.get("id", -1))
+        content = str(item.get("content", ""))
+        if 0 <= tid < vocab_size:
+            id_to_raw[tid] = content.encode("utf-8")
+            if item.get("special", False):
+                special_ids.add(tid)
+
+    # Assign merge ranks from `model.merges` (rank 0 = highest priority merge)
+    ranks = np.full((vocab_size,), -1, dtype=np.int32)
+    merges = model_obj.get("merges", [])
+    for rank_idx, m in enumerate(merges):
+        if isinstance(m, list) and len(m) == 2:
+            merged_str = m[0] + m[1]
+        elif isinstance(m, str) and " " in m:
+            a, b = m.split(" ", 1)
+            merged_str = a + b
+        else:
+            continue
+        tid = vocab_map.get(merged_str)
+        if tid is not None and 0 <= int(tid) < vocab_size and ranks[int(tid)] == -1:
+            ranks[int(tid)] = rank_idx
+
+    # Any non-special token not in merges (e.g. single bytes) gets rank = len(merges) + tid
+    base_rank = len(merges)
+    for tid in range(vocab_size):
+        if tid not in special_ids and ranks[tid] == -1 and len(id_to_raw[tid]) > 0:
+            ranks[tid] = base_rank + tid
+
+    offsets = np.zeros((vocab_size + 1,), dtype=np.uint32)
+    chunks: List[bytes] = []
+    cur = 0
+    for tid in range(vocab_size):
+        b = id_to_raw[tid]
+        offsets[tid] = cur
+        chunks.append(b)
+        cur += len(b)
+    offsets[vocab_size] = cur
+
+    return b"".join(chunks), offsets.tobytes(), ranks.tobytes()
+
+
 def quantize_rowwise_int8(weight: torch.Tensor) -> Tuple[bytes, bytes]:
     """Per-row symmetric INT8 quantization -> `(int8_bytes, fp16_scales_bytes)`."""
     wf = weight.detach().float().cpu()
@@ -114,6 +199,23 @@ class ZLLMWriter:
         self.add_raw_tensor(f"{prefix}.plane0", "bp3_plane0", [n_tiles, n_groups, 16, group_size // 8], p0.numpy().tobytes())
         self.add_raw_tensor(f"{prefix}.plane12", "bp3_plane12", [n_tiles, n_groups, 32, group_size // 8], p12.numpy().tobytes())
         self.add_raw_tensor(f"{prefix}.scales", "bp3_scales", [n_tiles, n_groups, 16], sc.view(torch.uint16).numpy().tobytes())
+
+    def add_lm_head_plane0_screen(self, weight: torch.Tensor, group_size: int = 128) -> None:
+        """Pack 1-bit sign Plane-0 + FP16 group scales of `lm_head` (`[V, D]`) for Stage-1 screening."""
+        V, D = int(weight.shape[0]), int(weight.shape[1])
+        if V % 16 != 0 or D % group_size != 0:
+            return
+        n_tiles = V // 16
+        n_groups = D // group_size
+        wf = weight.detach().float().cpu().view(n_tiles, 16, n_groups, group_size).permute(0, 2, 1, 3).contiguous()
+        sc = wf.abs().mean(dim=-1).clamp(min=1e-6).to(torch.float16).contiguous()
+        sign_bits = (wf >= 0).to(torch.uint8)
+        bits_w = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.uint8)
+        p0 = (sign_bits.view(n_tiles, n_groups, 16, group_size // 8, 8) * bits_w).sum(
+            dim=-1, dtype=torch.uint8
+        ).contiguous()
+        self.add_raw_tensor("lm_head_screen.plane0", "lm_p0", [n_tiles, n_groups, 16, group_size // 8], p0.numpy().tobytes())
+        self.add_raw_tensor("lm_head_screen.scales", "fp16", [n_tiles, n_groups, 16], sc.view(torch.uint16).numpy().tobytes())
 
     def finalize(self) -> Dict[str, Any]:
         """Write header, JSON manifest, and 64-byte aligned tensor blob to disk."""
@@ -315,11 +417,25 @@ def convert_state_dict_to_zllm(
     )
     if tokenizer_json_bytes is not None:
         writer.set_tokenizer_json(tokenizer_json_bytes)
+        vocab_sz = int(config.get("vocab_size", 0))
+        if vocab_sz > 0:
+            try:
+                v_bytes, v_offs, v_ranks = build_compact_vocab_blobs(tokenizer_json_bytes, vocab_sz)
+                writer.add_raw_tensor("vocab.bytes", "u8", [len(v_bytes)], v_bytes)
+                writer.add_raw_tensor("vocab.offsets", "u32", [vocab_sz + 1], v_offs)
+                writer.add_raw_tensor("vocab.ranks", "i32", [vocab_sz], v_ranks)
+            except Exception:
+                pass
 
     orig_fp16_bytes = 0
     counts = {"ffn_bp3": 0, "attn": 0, "other": 0}
+    lm_head_tensor: torch.Tensor | None = None
 
     for name, tensor in state_dict.items():
+        if name == "lm_head.weight":
+            lm_head_tensor = tensor
+        elif name == "model.embed_tokens.weight" and lm_head_tensor is None:
+            lm_head_tensor = tensor
         if (
             config.get("tie_word_embeddings")
             and name == "lm_head.weight"
@@ -341,6 +457,9 @@ def convert_state_dict_to_zllm(
             t_dtype = "fp32" if "norm" in name else "fp16"
             writer.add_torch_tensor(name, tensor, target_dtype=t_dtype)
             counts["other"] += 1
+
+    if lm_head_tensor is not None and lm_head_tensor.ndim == 2:
+        writer.add_lm_head_plane0_screen(lm_head_tensor, group_size=128)
 
     res = writer.finalize()
     dt = time.perf_counter() - t0
