@@ -943,6 +943,68 @@ static int lm_head_argmax_full(const float *x, const LinearWeight *emb, int V, i
     return best_id;
 }
 
+/* -------------------------------------------------------------------------- */
+/* 6b. Top-P / Temperature Sampling Helper                                    */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    float val;
+    int   id;
+} TopCand;
+
+static inline void topk_insert(TopCand *cands, int *n_cands, int cap, float val, int id) {
+    int n = *n_cands;
+    if (n < cap) {
+        cands[n].val = val;
+        cands[n].id  = id;
+        *n_cands = n + 1;
+        return;
+    }
+    int min_i = 0;
+    float min_v = cands[0].val;
+    for (int i = 1; i < cap; i++) {
+        if (cands[i].val < min_v) { min_v = cands[i].val; min_i = i; }
+    }
+    if (val > min_v) {
+        cands[min_i].val = val;
+        cands[min_i].id  = id;
+    }
+}
+
+static int cmp_cand_desc(const void *a, const void *b) {
+    float va = ((const TopCand *)a)->val;
+    float vb = ((const TopCand *)b)->val;
+    return (vb > va) - (vb < va);
+}
+
+static int sample_top_p(TopCand *cands, int n_cands, float temp, float top_p, uint32_t *rng) {
+    if (n_cands <= 0) return 0;
+    qsort(cands, (size_t)n_cands, sizeof(TopCand), cmp_cand_desc);
+    if (temp <= 0.0f || n_cands == 1) return cands[0].id;
+    float max_v = cands[0].val;
+    float probs[64];
+    float sum = 0.0f;
+    for (int i = 0; i < n_cands; i++) {
+        probs[i] = expf((cands[i].val - max_v) / temp);
+        sum += probs[i];
+    }
+    float inv_sum = 1.0f / (sum > 1e-12f ? sum : 1.0f);
+    float cdf = 0.0f;
+    int cutoff = n_cands;
+    for (int i = 0; i < n_cands; i++) {
+        probs[i] *= inv_sum;
+        cdf += probs[i];
+        if (cdf >= top_p && i >= 0) { cutoff = i + 1; break; }
+    }
+    float r = ((float)(zllm_xorshift32(rng) & 0xFFFFFFu) / 16777216.0f) * cdf;
+    float acc = 0.0f;
+    for (int i = 0; i < cutoff; i++) {
+        acc += probs[i];
+        if (r <= acc) return cands[i].id;
+    }
+    return cands[0].id;
+}
+
 static int lm_head_argmax_screened(
     const float *x,
     const ZllmModel *mdl,
@@ -954,7 +1016,10 @@ static int lm_head_argmax_screened(
     int n_stop,
     const int *recent,
     int n_recent,
-    float rep_penalty
+    float rep_penalty,
+    float temp,
+    float top_p,
+    uint32_t *rng
 ) {
     const int V = mdl->cfg.vocab_size;
     const int D = mdl->cfg.hidden_size;
@@ -988,17 +1053,55 @@ static int lm_head_argmax_screened(
     int k_tiles = (m_tiles < n_tiles) ? m_tiles : n_tiles;
     int pin_end = (pin_tokens < V) ? pin_tokens : V;
 
-    /* Stage 2: INT8 W8A16 (or FP16) refinement ONLY on top-M tiles + pinned hot tokens 0..pin_end-1 + stop tokens */
-    float best_val = -1e30f;
-    int   best_id  = 0;
+    /* Stage 2: INT8 W8A16 refinement on top-M tiles + pinned hot tokens + stop tokens */
+    if (temp <= 0.0f) {
+        float best_val = -1e30f;
+        int   best_id  = 0;
+        #pragma omp parallel
+        {
+            float lv = -1e30f;
+            int   li = 0;
+            #pragma omp for schedule(guided) nowait
+            for (int v = 0; v < pin_end; v++) {
+                float acc = apply_rep_penalty(dot_linear_row(&mdl->lm_head, v, x, D), v, recent, n_recent, rep_penalty);
+                if (acc > lv) { lv = acc; li = v; }
+            }
+            #pragma omp for schedule(guided) nowait
+            for (int idx = 0; idx < k_tiles; idx++) {
+                int row_base = ts[idx].tile * 16;
+                if (row_base + 15 < pin_end) continue;
+                for (int r = 0; r < 16; r++) {
+                    int v = row_base + r;
+                    if (v < pin_end) continue;
+                    float acc = apply_rep_penalty(dot_linear_row(&mdl->lm_head, v, x, D), v, recent, n_recent, rep_penalty);
+                    if (acc > lv) { lv = acc; li = v; }
+                }
+            }
+            #pragma omp critical
+            {
+                if (lv > best_val) { best_val = lv; best_id = li; }
+            }
+        }
+        for (int i = 0; i < n_stop; i++) {
+            int v = stop_ids[i];
+            if (v >= 0 && v < V) {
+                float acc = dot_linear_row(&mdl->lm_head, v, x, D);
+                if (acc > best_val) { best_val = acc; best_id = v; }
+            }
+        }
+        return best_id;
+    }
+
+    TopCand g_cands[64];
+    int     g_n = 0;
     #pragma omp parallel
     {
-        float lv = -1e30f;
-        int   li = 0;
+        TopCand lc[64];
+        int     ln = 0;
         #pragma omp for schedule(guided) nowait
         for (int v = 0; v < pin_end; v++) {
             float acc = apply_rep_penalty(dot_linear_row(&mdl->lm_head, v, x, D), v, recent, n_recent, rep_penalty);
-            if (acc > lv) { lv = acc; li = v; }
+            topk_insert(lc, &ln, 64, acc, v);
         }
         #pragma omp for schedule(guided) nowait
         for (int idx = 0; idx < k_tiles; idx++) {
@@ -1008,23 +1111,21 @@ static int lm_head_argmax_screened(
                 int v = row_base + r;
                 if (v < pin_end) continue;
                 float acc = apply_rep_penalty(dot_linear_row(&mdl->lm_head, v, x, D), v, recent, n_recent, rep_penalty);
-                if (acc > lv) { lv = acc; li = v; }
+                topk_insert(lc, &ln, 64, acc, v);
             }
         }
         #pragma omp critical
         {
-            if (lv > best_val) { best_val = lv; best_id = li; }
+            for (int i = 0; i < ln; i++) topk_insert(g_cands, &g_n, 64, lc[i].val, lc[i].id);
         }
     }
-    /* Always evaluate high-ID special stop tokens (e.g., Qwen <|im_end|>=151645, <|endoftext|>=151643) */
     for (int i = 0; i < n_stop; i++) {
         int v = stop_ids[i];
         if (v >= 0 && v < V) {
-            float acc = dot_linear_row(&mdl->lm_head, v, x, D);
-            if (acc > best_val) { best_val = acc; best_id = v; }
+            topk_insert(g_cands, &g_n, 64, dot_linear_row(&mdl->lm_head, v, x, D), v);
         }
     }
-    return best_id;
+    return sample_top_p(g_cands, g_n, temp, top_p, rng);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1037,6 +1138,9 @@ typedef struct {
     int            lm_tiles;
     int            pin_tokens;
     float          rep_penalty;
+    float          temp;
+    float          top_p;
+    uint32_t       rng;
     int            stop_ids[8];
     int            n_stop;
     float         *x, *xb, *xb2;
@@ -1067,6 +1171,9 @@ static void run_state_alloc(RunState *s, const ZllmConfig *c, int max_seq,
     s->lm_tiles    = lm_tiles;
     s->pin_tokens  = pin_tokens;
     s->rep_penalty = rep_penalty;
+    s->temp        = 0.0f;
+    s->top_p       = 0.9f;
+    s->rng         = 42u;
     s->n_stop      = 0;
     s->prof_attn_ms = 0.0;
     s->prof_ffn_ms  = 0.0;
@@ -1250,12 +1357,271 @@ static int forward_token(const ZllmModel *mdl, RunState *s, int token_id, int po
     double tpl0 = s->do_profile ? zllm_now_ms() : 0.0;
     rmsnorm_fp32(s->xb, s->x, mdl->final_norm, D, c->rms_norm_eps);
     int tok = lm_head_argmax_screened(s->xb, mdl, &s->ap, s->ts, s->lm_tiles, s->pin_tokens,
-                                      s->stop_ids, s->n_stop, recent, n_recent, s->rep_penalty);
+                                      s->stop_ids, s->n_stop, recent, n_recent, s->rep_penalty,
+                                      s->temp, s->top_p, &s->rng);
     if (s->do_profile) {
         s->prof_lm_ms += (zllm_now_ms() - tpl0);
         s->prof_tokens++;
     }
     return tok;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 7b. Native C `KVR2` Zero-Decompression INT4-KV SSD Save / Load             */
+/*     100% binary-compatible with `python/zllm/kv_codec.py` (`KVR2` magic)   */
+/* -------------------------------------------------------------------------- */
+
+#pragma pack(push, 1)
+typedef struct {
+    char     magic[4];    /* "KVR2" */
+    uint32_t L;
+    uint32_t H;
+    uint32_t S;
+    uint32_t D;
+    uint32_t n_sinks;
+    uint32_t payload_len;
+} Kvr2Header;
+#pragma pack(pop)
+
+static inline uint16_t zllm_fp32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return (uint16_t)(u >> 16);
+}
+
+static int kvr2_save(const char *path, const ZllmConfig *c, const RunState *s, int S) {
+    const int L = c->num_layers;
+    const int H = c->num_kv_heads;
+    const int D = c->head_dim;
+    const int kv_dim = H * D;
+    const int n_sinks = (S < 4) ? S : 4;
+    const int S_body = S - n_sinks;
+
+    size_t sink_nbytes = (size_t)L * (size_t)H * (size_t)n_sinks * (size_t)D * 2;
+    size_t k_nbytes    = (size_t)L * (size_t)H * (size_t)S_body * (size_t)(D / 2);
+    size_t k_meta      = (size_t)L * (size_t)H * (size_t)D * 2;
+    size_t v_nbytes    = (size_t)L * (size_t)H * (size_t)S_body * (size_t)(D / 2);
+    size_t v_meta      = (size_t)L * (size_t)H * (size_t)S_body * 2;
+    size_t payload_len = 2 * sink_nbytes + k_nbytes + 2 * k_meta + v_nbytes + 2 * v_meta;
+    size_t raw_len     = sizeof(Kvr2Header) + payload_len;
+    size_t aligned_len = ((raw_len + 65535u) / 65536u) * 65536u;
+
+    uint8_t *buf = (uint8_t *)calloc(1, aligned_len);
+    if (!buf) return -1;
+
+    Kvr2Header hdr;
+    memcpy(hdr.magic, "KVR2", 4);
+    hdr.L = (uint32_t)L; hdr.H = (uint32_t)H; hdr.S = (uint32_t)S;
+    hdr.D = (uint32_t)D; hdr.n_sinks = (uint32_t)n_sinks; hdr.payload_len = (uint32_t)payload_len;
+    memcpy(buf, &hdr, sizeof(hdr));
+
+    uint8_t  *p = buf + sizeof(hdr);
+    uint16_t *k_sinks = (uint16_t *)p; p += sink_nbytes;
+    uint16_t *v_sinks = (uint16_t *)p; p += sink_nbytes;
+    uint8_t  *k_pack  = p;             p += k_nbytes;
+    uint16_t *k_sc    = (uint16_t *)p; p += k_meta;
+    uint16_t *k_min   = (uint16_t *)p; p += k_meta;
+    uint8_t  *v_pack  = p;             p += v_nbytes;
+    uint16_t *v_sc    = (uint16_t *)p; p += v_meta;
+    uint16_t *v_min   = (uint16_t *)p;
+
+    #pragma omp parallel for schedule(static)
+    for (int l = 0; l < L; l++) {
+        size_t layer_off = (size_t)l * (size_t)s->max_seq * (size_t)kv_dim;
+        for (int h = 0; h < H; h++) {
+            /* 1. Sinks [l, h, 0..n_sinks-1, d] in exact BF16 */
+            for (int t = 0; t < n_sinks; t++) {
+                const uint16_t *src_k = s->key_cache   + layer_off + (size_t)t * (size_t)kv_dim + h * D;
+                const uint16_t *src_v = s->value_cache + layer_off + (size_t)t * (size_t)kv_dim + h * D;
+                uint16_t *dst_k = k_sinks + (((size_t)l * H + h) * n_sinks + t) * D;
+                uint16_t *dst_v = v_sinks + (((size_t)l * H + h) * n_sinks + t) * D;
+                for (int d = 0; d < D; d++) {
+                    dst_k[d] = zllm_fp32_to_bf16(zllm_fp16_to_fp32(src_k[d]));
+                    dst_v[d] = zllm_fp32_to_bf16(zllm_fp16_to_fp32(src_v[d]));
+                }
+            }
+            if (S_body <= 0) continue;
+
+            /* 2. Keys: per-channel asymmetric INT4 across t in [n_sinks..S-1] */
+            float ch_min[256], ch_sc[256], ch_inv[256];
+            for (int d = 0; d < D; d++) {
+                float mn = 1e30f, mx = -1e30f;
+                for (int t = n_sinks; t < S; t++) {
+                    float val = zllm_fp16_to_fp32(s->key_cache[layer_off + (size_t)t * (size_t)kv_dim + h * D + d]);
+                    if (val < mn) mn = val;
+                    if (val > mx) mx = val;
+                }
+                float sc = (mx - mn);
+                if (sc < 1e-6f) sc = 1e-6f;
+                sc /= 15.0f;
+                ch_min[d] = mn; ch_sc[d] = sc; ch_inv[d] = 1.0f / sc;
+                size_t ch_idx = ((size_t)l * H + h) * D + d;
+                k_sc[ch_idx]  = zllm_fp32_to_fp16(sc);
+                k_min[ch_idx] = zllm_fp32_to_fp16(mn);
+            }
+            for (int tb = 0; tb < S_body; tb++) {
+                const uint16_t *src_k = s->key_cache + layer_off + (size_t)(tb + n_sinks) * (size_t)kv_dim + h * D;
+                uint8_t *dst = k_pack + (((size_t)l * H + h) * S_body + tb) * (D / 2);
+                for (int j = 0; j < D / 2; j++) {
+                    int d0 = 2 * j, d1 = d0 + 1;
+                    int q0 = (int)lrintf((zllm_fp16_to_fp32(src_k[d0]) - ch_min[d0]) * ch_inv[d0]);
+                    int q1 = (int)lrintf((zllm_fp16_to_fp32(src_k[d1]) - ch_min[d1]) * ch_inv[d1]);
+                    if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                    if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                    dst[j] = (uint8_t)(q0 | (q1 << 4));
+                }
+            }
+
+            /* 3. Values: per-token asymmetric INT4 across d in [0..D-1] */
+            for (int tb = 0; tb < S_body; tb++) {
+                const uint16_t *src_v = s->value_cache + layer_off + (size_t)(tb + n_sinks) * (size_t)kv_dim + h * D;
+                float mn = 1e30f, mx = -1e30f;
+                float vf[256];
+                for (int d = 0; d < D; d++) {
+                    vf[d] = zllm_fp16_to_fp32(src_v[d]);
+                    if (vf[d] < mn) mn = vf[d];
+                    if (vf[d] > mx) mx = vf[d];
+                }
+                float sc = (mx - mn);
+                if (sc < 1e-6f) sc = 1e-6f;
+                sc /= 15.0f;
+                float inv = 1.0f / sc;
+                size_t vm_idx = ((size_t)l * H + h) * S_body + tb;
+                v_sc[vm_idx]  = zllm_fp32_to_fp16(sc);
+                v_min[vm_idx] = zllm_fp32_to_fp16(mn);
+                uint8_t *dst = v_pack + vm_idx * (D / 2);
+                for (int j = 0; j < D / 2; j++) {
+                    int q0 = (int)lrintf((vf[2 * j]     - mn) * inv);
+                    int q1 = (int)lrintf((vf[2 * j + 1] - mn) * inv);
+                    if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                    if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                    dst[j] = (uint8_t)(q0 | (q1 << 4));
+                }
+            }
+        }
+    }
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { free(buf); return -2; }
+    size_t nw = fwrite(buf, 1, aligned_len, fp);
+    fclose(fp);
+    free(buf);
+    return (nw == aligned_len) ? 0 : -3;
+}
+
+static int kvr2_peek_seq(const char *path, int *out_S) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    Kvr2Header hdr;
+    size_t nr = fread(&hdr, 1, sizeof(hdr), fp);
+    fclose(fp);
+    if (nr != sizeof(hdr) || memcmp(hdr.magic, "KVR2", 4) != 0) return -2;
+    *out_S = (int)hdr.S;
+    return 0;
+}
+
+static int kvr2_load(const char *path, const ZllmConfig *c, RunState *s, int *out_S) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz < (long)sizeof(Kvr2Header)) { fclose(fp); return -2; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) { fclose(fp); return -3; }
+    if (fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) { free(buf); fclose(fp); return -4; }
+    fclose(fp);
+
+    Kvr2Header hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (memcmp(hdr.magic, "KVR2", 4) != 0 ||
+        (int)hdr.L != c->num_layers || (int)hdr.H != c->num_kv_heads || (int)hdr.D != c->head_dim) {
+        fprintf(stderr, "zllm-run: incompatible KVR2 page %s\n", path);
+        free(buf);
+        return -5;
+    }
+    const int L = (int)hdr.L, H = (int)hdr.H, S = (int)hdr.S, D = (int)hdr.D, n_sinks = (int)hdr.n_sinks;
+    const int S_body = S - n_sinks;
+    const int kv_dim = H * D;
+    if (S >= s->max_seq) { fprintf(stderr, "zllm-run: KVR2 S=%d exceeds ctx=%d\n", S, s->max_seq); free(buf); return -6; }
+
+    size_t sink_nbytes = (size_t)L * (size_t)H * (size_t)n_sinks * (size_t)D * 2;
+    size_t k_nbytes    = (size_t)L * (size_t)H * (size_t)S_body * (size_t)(D / 2);
+    size_t k_meta      = (size_t)L * (size_t)H * (size_t)D * 2;
+    size_t v_nbytes    = (size_t)L * (size_t)H * (size_t)S_body * (size_t)(D / 2);
+    size_t v_meta      = (size_t)L * (size_t)H * (size_t)S_body * 2;
+
+    const uint8_t  *p = buf + sizeof(hdr);
+    const uint16_t *k_sinks = (const uint16_t *)p; p += sink_nbytes;
+    const uint16_t *v_sinks = (const uint16_t *)p; p += sink_nbytes;
+    const uint8_t  *k_pack  = p;                   p += k_nbytes;
+    const uint16_t *k_sc    = (const uint16_t *)p; p += k_meta;
+    const uint16_t *k_min   = (const uint16_t *)p; p += k_meta;
+    const uint8_t  *v_pack  = p;                   p += v_nbytes;
+    const uint16_t *v_sc    = (const uint16_t *)p; p += v_meta;
+    const uint16_t *v_min   = (const uint16_t *)p;
+
+    #pragma omp parallel for schedule(static)
+    for (int l = 0; l < L; l++) {
+        size_t layer_off = (size_t)l * (size_t)s->max_seq * (size_t)kv_dim;
+        for (int h = 0; h < H; h++) {
+            for (int t = 0; t < n_sinks; t++) {
+                const uint16_t *src_k = k_sinks + (((size_t)l * H + h) * n_sinks + t) * D;
+                const uint16_t *src_v = v_sinks + (((size_t)l * H + h) * n_sinks + t) * D;
+                uint16_t *dst_k = s->key_cache   + layer_off + (size_t)t * (size_t)kv_dim + h * D;
+                uint16_t *dst_v = s->value_cache + layer_off + (size_t)t * (size_t)kv_dim + h * D;
+                for (int d = 0; d < D; d++) {
+                    dst_k[d] = zllm_fp32_to_fp16(zllm_bf16_to_fp32(src_k[d]));
+                    dst_v[d] = zllm_fp32_to_fp16(zllm_bf16_to_fp32(src_v[d]));
+                }
+            }
+            if (S_body <= 0) continue;
+
+            float ch_sc[256], ch_min[256];
+            for (int d = 0; d < D; d++) {
+                size_t ch_idx = ((size_t)l * H + h) * D + d;
+                ch_sc[d]  = zllm_fp16_to_fp32(k_sc[ch_idx]);
+                ch_min[d] = zllm_fp16_to_fp32(k_min[ch_idx]);
+            }
+            for (int tb = 0; tb < S_body; tb++) {
+                const uint8_t *kp = k_pack + (((size_t)l * H + h) * S_body + tb) * (D / 2);
+                uint16_t *dk = s->key_cache + layer_off + (size_t)(tb + n_sinks) * (size_t)kv_dim + h * D;
+                for (int j = 0; j < D / 2; j++) {
+                    int d0 = 2 * j, d1 = d0 + 1;
+                    dk[d0] = zllm_fp32_to_fp16((float)(kp[j] & 0x0F) * ch_sc[d0] + ch_min[d0]);
+                    dk[d1] = zllm_fp32_to_fp16((float)(kp[j] >> 4)   * ch_sc[d1] + ch_min[d1]);
+                }
+
+                size_t vm_idx = ((size_t)l * H + h) * S_body + tb;
+                float vsc = zllm_fp16_to_fp32(v_sc[vm_idx]);
+                float vmn = zllm_fp16_to_fp32(v_min[vm_idx]);
+                const uint8_t *vp = v_pack + vm_idx * (D / 2);
+                uint16_t *dv = s->value_cache + layer_off + (size_t)(tb + n_sinks) * (size_t)kv_dim + h * D;
+                for (int j = 0; j < D / 2; j++) {
+                    dv[2 * j]     = zllm_fp32_to_fp16((float)(vp[j] & 0x0F) * vsc + vmn);
+                    dv[2 * j + 1] = zllm_fp32_to_fp16((float)(vp[j] >> 4)   * vsc + vmn);
+                }
+            }
+        }
+    }
+    free(buf);
+    *out_S = S;
+    return 0;
+}
+
+static char *read_text_file(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz < 0) { fclose(fp); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t nr = fread(buf, 1, (size_t)sz, fp);
+    buf[nr] = '\0';
+    fclose(fp);
+    return buf;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1287,14 +1653,18 @@ static void add_stop_token(RunState *s, int tok) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-                "Usage: %s <model.zllm> [--prompt \"Hello\"] [--chat] [--interactive|-i] [--tokens \"1,2,3\"] "
+                "Usage: %s <model.zllm> [--prompt \"Hello\"] [--doc file.txt] [--save-kv page.kvr2] "
+                "[--load-kv page.kvr2] [--chat] [--interactive|-i] [--tokens \"1,2,3\"] "
                 "[--steps 64] [--ctx-size 2048] [--threads 0] [--keep-ratio 1.0] [--lm-tiles 256] "
-                "[--pin-tokens 4096] [--repeat-penalty 1.10] [--profile]\n",
+                "[--pin-tokens 4096] [--repeat-penalty 1.10] [--temp 0.0] [--top-p 0.9] [--seed 42] [--profile]\n",
                 argv[0]);
         return 1;
     }
     const char *model_path  = argv[1];
     const char *prompt_text = NULL;
+    const char *doc_path    = NULL;
+    const char *save_kv     = NULL;
+    const char *load_kv     = NULL;
     const char *tokens_str  = NULL;
     int   use_chat    = 0;
     int   interactive = 0;
@@ -1305,10 +1675,16 @@ int main(int argc, char **argv) {
     int   lm_tiles    = 256;
     int   pin_tokens  = 4096;
     float rep_penalty = 1.10f;
+    float temp        = 0.0f;
+    float top_p       = 0.9f;
+    uint32_t seed     = 42u;
     int   do_profile  = 0;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_text = argv[++i];
+        else if (strcmp(argv[i], "--doc") == 0 && i + 1 < argc) doc_path = argv[++i];
+        else if (strcmp(argv[i], "--save-kv") == 0 && i + 1 < argc) save_kv = argv[++i];
+        else if (strcmp(argv[i], "--load-kv") == 0 && i + 1 < argc) load_kv = argv[++i];
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens_str = argv[++i];
         else if (strcmp(argv[i], "--chat") == 0) use_chat = 1;
         else if (strcmp(argv[i], "--interactive") == 0 || strcmp(argv[i], "-i") == 0) { interactive = 1; use_chat = 1; }
@@ -1319,6 +1695,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--lm-tiles") == 0 && i + 1 < argc) lm_tiles = atoi(argv[++i]);
         else if (strcmp(argv[i], "--pin-tokens") == 0 && i + 1 < argc) pin_tokens = atoi(argv[++i]);
         else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) rep_penalty = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--profile") == 0) do_profile = 1;
     }
 #ifdef _OPENMP
@@ -1346,9 +1725,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         vocab_build_hash(&mdl.vocab);
-        int max_seq = (ctx_size > steps + 64) ? ctx_size : (steps + 64);
+        int loaded_S = 0;
+        if (load_kv) {
+            if (kvr2_peek_seq(load_kv, &loaded_S) != 0) {
+                fprintf(stderr, "zllm-run: failed to open KVR2 page %s\n", load_kv);
+                free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm); return 1;
+            }
+        }
+        int max_seq = (ctx_size > loaded_S + steps + 128) ? ctx_size : (loaded_S + steps + 128);
         RunState state;
         run_state_alloc(&state, &mdl.cfg, max_seq, keep_ratio, lm_tiles, pin_tokens, rep_penalty);
+        state.temp = temp; state.top_p = top_p; state.rng = seed ? seed : 42u;
         int im_start = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_start|>", 12);
         int im_end   = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10);
         add_stop_token(&state, mdl.cfg.eos_token_id);
@@ -1356,12 +1743,20 @@ int main(int argc, char **argv) {
         add_stop_token(&state, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|endoftext|>", 13));
         add_stop_token(&state, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|eot_id|>", 10));
 
+        int pos = 0;
+        if (load_kv) {
+            double t_kv0 = zllm_now_ms();
+            if (kvr2_load(load_kv, &mdl.cfg, &state, &pos) != 0) {
+                run_state_free(&state); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm); return 1;
+            }
+            printf("[zllm-run] Loaded KVR2 SSD page %s (%d tokens) in %.2f ms\n", load_kv, pos, zllm_now_ms() - t_kv0);
+        }
+
         printf("[zllm-run] Interactive chat | ISA=%s | L=%d D=%d F=%d | ctx=%d | threads=%d | mmap=%.2f ms\n",
                detect_simd_name(), mdl.cfg.num_layers, mdl.cfg.hidden_size, mdl.cfg.intermediate_size,
                max_seq, omp_get_max_threads(), open_ms);
         printf("[zllm-run] Type a message (or /reset to clear KV cache, /exit to quit).\n");
 
-        int pos = 0;
         char line[4096];
         int turn_toks[4096];
         int gen_ids[2048];
@@ -1443,37 +1838,78 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    int prompt[4096];
+    int *prompt = (int *)malloc(16384 * sizeof(int));
     int n_prompt = 0;
 
-    if (prompt_text) {
+    if (doc_path || prompt_text) {
         if (!mdl.vocab.bytes || !mdl.vocab.offsets || !mdl.vocab.ranks) {
-            fprintf(stderr, "zllm-run: --prompt requires embedded vocab tables (re-export with zllm convert v0.7+)\n");
-            free(mdl.layers);
-            zllm_mmap_close(&mm);
-            return 1;
+            fprintf(stderr, "zllm-run: --prompt/--doc requires embedded vocab tables\n");
+            free(prompt); free(mdl.layers); zllm_mmap_close(&mm); return 1;
         }
         vocab_build_hash(&mdl.vocab);
-        if (use_chat) {
-            int im_start = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_start|>", 12);
-            int im_end   = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10);
+        int im_start = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_start|>", 12);
+        int im_end   = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10);
+
+        if (doc_path) {
+            char *doc_txt = read_text_file(doc_path);
+            if (!doc_txt) {
+                fprintf(stderr, "zllm-run: failed to read --doc %s\n", doc_path);
+                free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm); return 1;
+            }
             if (im_start >= 0 && im_end >= 0) {
                 prompt[n_prompt++] = im_start;
-                n_prompt += vocab_encode_bpe(&mdl.vocab, "user\n", prompt + n_prompt, 4096 - n_prompt);
-                n_prompt += vocab_encode_bpe(&mdl.vocab, prompt_text, prompt + n_prompt, 4096 - n_prompt);
-                prompt[n_prompt++] = im_end;
-                n_prompt += vocab_encode_bpe(&mdl.vocab, "\n", prompt + n_prompt, 4096 - n_prompt);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "system\nYou are a precise factual assistant. Answer using only the document.<|im_end|>\n", prompt + n_prompt, 16384 - n_prompt);
+                /* Replace literal <|im_end|> cleanly: encode properly */
+                n_prompt = 0;
                 prompt[n_prompt++] = im_start;
-                n_prompt += vocab_encode_bpe(&mdl.vocab, "assistant\n", prompt + n_prompt, 4096 - n_prompt);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "system\nYou are a precise factual assistant. Answer using only the document.", prompt + n_prompt, 16384 - n_prompt);
+                prompt[n_prompt++] = im_end;
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "\n", prompt + n_prompt, 16384 - n_prompt);
+                prompt[n_prompt++] = im_start;
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "user\nDocument:\n", prompt + n_prompt, 16384 - n_prompt);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, doc_txt, prompt + n_prompt, 16384 - n_prompt);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "\n", prompt + n_prompt, 16384 - n_prompt);
             } else {
-                n_prompt = vocab_encode_bpe(&mdl.vocab, prompt_text, prompt, 4096);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, doc_txt, prompt + n_prompt, 16384 - n_prompt);
             }
-        } else {
-            n_prompt = vocab_encode_bpe(&mdl.vocab, prompt_text, prompt, 4096);
+            free(doc_txt);
+        }
+
+        if (prompt_text) {
+            if (load_kv) {
+                /* Continuing after a precomputed KVR2 document prefix */
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "Question: ", prompt + n_prompt, 16384 - n_prompt);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, prompt_text, prompt + n_prompt, 16384 - n_prompt);
+                if (im_start >= 0 && im_end >= 0) {
+                    prompt[n_prompt++] = im_end;
+                    n_prompt += vocab_encode_bpe(&mdl.vocab, "\n", prompt + n_prompt, 16384 - n_prompt);
+                    prompt[n_prompt++] = im_start;
+                    n_prompt += vocab_encode_bpe(&mdl.vocab, "assistant\n", prompt + n_prompt, 16384 - n_prompt);
+                }
+            } else if (doc_path) {
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "Question: ", prompt + n_prompt, 16384 - n_prompt);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, prompt_text, prompt + n_prompt, 16384 - n_prompt);
+                if (im_start >= 0 && im_end >= 0) {
+                    prompt[n_prompt++] = im_end;
+                    n_prompt += vocab_encode_bpe(&mdl.vocab, "\n", prompt + n_prompt, 16384 - n_prompt);
+                    prompt[n_prompt++] = im_start;
+                    n_prompt += vocab_encode_bpe(&mdl.vocab, "assistant\n", prompt + n_prompt, 16384 - n_prompt);
+                }
+            } else if (use_chat && im_start >= 0 && im_end >= 0) {
+                prompt[n_prompt++] = im_start;
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "user\n", prompt + n_prompt, 16384 - n_prompt);
+                n_prompt += vocab_encode_bpe(&mdl.vocab, prompt_text, prompt + n_prompt, 16384 - n_prompt);
+                prompt[n_prompt++] = im_end;
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "\n", prompt + n_prompt, 16384 - n_prompt);
+                prompt[n_prompt++] = im_start;
+                n_prompt += vocab_encode_bpe(&mdl.vocab, "assistant\n", prompt + n_prompt, 16384 - n_prompt);
+            } else {
+                n_prompt += vocab_encode_bpe(&mdl.vocab, prompt_text, prompt + n_prompt, 16384 - n_prompt);
+            }
         }
     } else if (tokens_str) {
         const char *p = tokens_str;
-        while (*p && n_prompt < 4096) {
+        while (*p && n_prompt < 16384) {
             char *endp = NULL;
             long id = strtol(p, &endp, 10);
             if (endp == p) break;
@@ -1483,9 +1919,18 @@ int main(int argc, char **argv) {
     }
     if (n_prompt == 0) { prompt[0] = 1; n_prompt = 1; }
 
-    int max_seq = n_prompt + steps + 16;
+    int loaded_S = 0;
+    if (load_kv) {
+        if (kvr2_peek_seq(load_kv, &loaded_S) != 0) {
+            fprintf(stderr, "zllm-run: failed to read KVR2 header %s\n", load_kv);
+            free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm); return 1;
+        }
+    }
+
+    int max_seq = loaded_S + n_prompt + steps + 32;
     RunState state;
     run_state_alloc(&state, &mdl.cfg, max_seq, keep_ratio, lm_tiles, pin_tokens, rep_penalty);
+    state.temp = temp; state.top_p = top_p; state.rng = seed ? seed : 42u;
     add_stop_token(&state, mdl.cfg.eos_token_id);
     if (mdl.vocab.ht_ids) {
         add_stop_token(&state, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10));
@@ -1499,12 +1944,39 @@ int main(int argc, char **argv) {
            keep_ratio, (mdl.lm_screen_p0 && lm_tiles > 0) ? "on" : "off",
            omp_get_max_threads(), open_ms);
 
+    int pos = 0;
+    double kv_load_ms = 0.0;
+    if (load_kv) {
+        double t_kv0 = zllm_now_ms();
+        if (kvr2_load(load_kv, &mdl.cfg, &state, &pos) != 0) {
+            run_state_free(&state); free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm); return 1;
+        }
+        kv_load_ms = zllm_now_ms() - t_kv0;
+        printf("[zllm-run] Loaded KVR2 SSD page %s (%d tokens) in %.2f ms\n", load_kv, pos, kv_load_ms);
+    }
+
     double t_pref0 = zllm_now_ms();
     int next_tok = 0;
+    int need_logits = (save_kv && !prompt_text) ? 0 : 1;
     for (int i = 0; i < n_prompt; i++) {
-        next_tok = forward_token(&mdl, &state, prompt[i], i, (i == n_prompt - 1), NULL, 0);
+        next_tok = forward_token(&mdl, &state, prompt[i], pos++, (need_logits && i == n_prompt - 1), NULL, 0);
     }
     double pref_ms = zllm_now_ms() - t_pref0;
+
+    if (save_kv) {
+        double t_sv0 = zllm_now_ms();
+        if (kvr2_save(save_kv, &mdl.cfg, &state, pos) != 0) {
+            fprintf(stderr, "zllm-run: failed to save KVR2 page %s\n", save_kv);
+        } else {
+            printf("[zllm-run] Saved KVR2 SSD page %s (%d tokens) in %.2f ms\n", save_kv, pos, zllm_now_ms() - t_sv0);
+        }
+        if (!prompt_text) {
+            printf("[zllm-run] Indexed %d tokens in %.1f ms (%.2f tok/s)\n",
+                   n_prompt, pref_ms, (double)n_prompt * 1000.0 / (pref_ms > 1e-6 ? pref_ms : 1.0));
+            run_state_free(&state); free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm);
+            return 0;
+        }
+    }
 
     int gen_ids[2048];
     int n_gen = 0;
@@ -1519,7 +1991,6 @@ int main(int argc, char **argv) {
 
     double t_dec0 = zllm_now_ms();
     state.do_profile = do_profile;
-    int pos = n_prompt;
     for (int s = 1; s < steps && n_gen < 2048; s++) {
         if (is_stop_token(&state, next_tok)) break;
         int win = (n_gen < 64) ? n_gen : 64;
@@ -1535,9 +2006,14 @@ int main(int argc, char **argv) {
     if (prompt_text && n_gen > 0) printf("\n");
 
     double dec_tok_s = (n_gen > 1 && dec_ms > 0.0) ? ((double)(n_gen - 1) * 1000.0 / dec_ms) : 0.0;
-    printf("[zllm-run] Prefill: %d tok in %.1f ms (%.2f tok/s) | Decode: %d tok in %.1f ms (%.2f tok/s)\n",
-           n_prompt, pref_ms, (double)n_prompt * 1000.0 / (pref_ms > 1e-6 ? pref_ms : 1.0),
-           n_gen, dec_ms, dec_tok_s);
+    if (load_kv) {
+        printf("[zllm-run] TTFT (KVR2 load %.1f ms + query %d tok %.1f ms) = %.1f ms | Decode: %d tok in %.1f ms (%.2f tok/s)\n",
+               kv_load_ms, n_prompt, pref_ms, kv_load_ms + pref_ms, n_gen, dec_ms, dec_tok_s);
+    } else {
+        printf("[zllm-run] Prefill: %d tok in %.1f ms (%.2f tok/s) | Decode: %d tok in %.1f ms (%.2f tok/s)\n",
+               n_prompt, pref_ms, (double)n_prompt * 1000.0 / (pref_ms > 1e-6 ? pref_ms : 1.0),
+               n_gen, dec_ms, dec_tok_s);
+    }
     if (do_profile && state.prof_tokens > 0) {
         double n = (double)state.prof_tokens;
         printf("[profile/tok] attn=%.2f ms | ffn=%.2f ms | lm_head=%.2f ms | sum=%.2f ms\n",
@@ -1549,6 +2025,7 @@ int main(int argc, char **argv) {
     printf("\n");
 
     run_state_free(&state);
+    free(prompt);
     free(mdl.vocab.ht_ids);
     free(mdl.layers);
     zllm_mmap_close(&mm);
