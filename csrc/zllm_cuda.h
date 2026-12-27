@@ -27,6 +27,7 @@ typedef void    *CUfunction;
 typedef void    *CUstream;
 typedef void    *CUgraph;
 typedef void    *CUgraphExec;
+typedef void    *CUevent;
 typedef uint64_t CUdeviceptr;
 
 typedef int      nvrtcResult;
@@ -36,6 +37,9 @@ typedef void    *nvrtcProgram;
 #define NVRTC_SUCCESS 0
 #define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR 75
 #define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR 76
+#define CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES 1
+#define CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES  2
+#define CU_FUNC_ATTRIBUTE_NUM_REGS          4
 
 /* Dynamic function pointer table */
 typedef struct {
@@ -68,6 +72,12 @@ typedef struct {
     CUresult (*cuModuleLoadData)(CUmodule *, const void *);
     CUresult (*cuModuleUnload)(CUmodule);
     CUresult (*cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
+    CUresult (*cuFuncGetAttribute)(int *, int, CUfunction);
+    CUresult (*cuEventCreate)(CUevent *, unsigned int);
+    CUresult (*cuEventDestroy_v2)(CUevent);
+    CUresult (*cuEventRecord)(CUevent, CUstream);
+    CUresult (*cuEventSynchronize)(CUevent);
+    CUresult (*cuEventElapsedTime)(float *, CUevent, CUevent);
     CUresult (*cuLaunchKernel)(CUfunction,
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, unsigned int, unsigned int,
@@ -157,6 +167,12 @@ static int zllm_cuda_load_api(CudaApi *api) {
     LOAD_SYM(api->h_cuda, cuModuleLoadData,     "cuModuleLoadData");
     LOAD_SYM(api->h_cuda, cuModuleUnload,       "cuModuleUnload");
     LOAD_SYM(api->h_cuda, cuModuleGetFunction,  "cuModuleGetFunction");
+    LOAD_SYM(api->h_cuda, cuFuncGetAttribute,   "cuFuncGetAttribute");
+    LOAD_SYM(api->h_cuda, cuEventCreate,        "cuEventCreate");
+    LOAD_SYM(api->h_cuda, cuEventDestroy_v2,    "cuEventDestroy_v2");
+    LOAD_SYM(api->h_cuda, cuEventRecord,        "cuEventRecord");
+    LOAD_SYM(api->h_cuda, cuEventSynchronize,   "cuEventSynchronize");
+    LOAD_SYM(api->h_cuda, cuEventElapsedTime,   "cuEventElapsedTime");
     LOAD_SYM(api->h_cuda, cuLaunchKernel,       "cuLaunchKernel");
 
     LOAD_SYM(api->h_nvrtc, nvrtcCreateProgram,     "nvrtcCreateProgram");
@@ -293,23 +309,33 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    }\n"
 "}\n"
 "\n"
-"/* Group-32 INT4 MatVec (4 warps/block = 4 rows/block, split nibble layout) */\n"
-"__global__ void k_matvec_int4_g32(float *out, const float *x, const u8 *q4, const u16 *q4_sc,\n"
-"                                  const u16 *bias, int M, int K, int add_to_out) {\n"
+"/* Group-32 INT4 MatVec (4 warps/block, 32-bit coalesced u32 + float4 loads: 8 weights/iter!) */\n"
+"__global__ void k_matvec_int4_g32(float *out, const float * __restrict__ x, const u8 * __restrict__ q4, const u16 * __restrict__ q4_sc,\n"
+"                                  const u16 * __restrict__ bias, int M, int K, int add_to_out) {\n"
 "    int warp = threadIdx.x >> 5;\n"
 "    int lane = threadIdx.x & 31;\n"
 "    int r = blockIdx.x * 4 + warp;\n"
 "    if (r >= M) return;\n"
 "    int n_groups = K >> 5;\n"
-"    const u8  *row_q4 = q4    + (u64)r * (u64)(K >> 1);\n"
+"    const u32 *row_q4 = (const u32 *)(q4 + (u64)r * (u64)(K >> 1));\n"
 "    const u16 *row_sc = q4_sc + (u64)r * (u64)n_groups;\n"
+"    int grp0 = lane >> 2;\n"
+"    int sub  = lane & 3;\n"
 "    float acc = 0.0f;\n"
-"    int half_l = lane & 15;\n"
-"    int hi_bit = lane >> 4;\n"
-"    for (int g = 0; g < n_groups; g++) {\n"
-"        u8 b = row_q4[g * 16 + half_l];\n"
-"        int q = hi_bit ? ((b >> 4) - 8) : ((b & 0x0F) - 8);\n"
-"        acc += ((float)q * fp16_to_fp32(row_sc[g])) * x[g * 32 + lane];\n"
+"    for (int g = grp0; g < n_groups; g += 8) {\n"
+"        u32 w4 = row_q4[g * 4 + sub];\n"
+"        float sc = fp16_to_fp32(row_sc[g]);\n"
+"        const float4 xlo = ((const float4 *)(x + g * 32))[sub];\n"
+"        const float4 xhi = ((const float4 *)(x + g * 32 + 16))[sub];\n"
+"        float s = (float)((int)(w4 & 0xFu) - 8) * xlo.x\n"
+"                + (float)((int)((w4 >> 8) & 0xFu) - 8) * xlo.y\n"
+"                + (float)((int)((w4 >> 16) & 0xFu) - 8) * xlo.z\n"
+"                + (float)((int)((w4 >> 24) & 0xFu) - 8) * xlo.w\n"
+"                + (float)((int)((w4 >> 4) & 0xFu) - 8) * xhi.x\n"
+"                + (float)((int)((w4 >> 12) & 0xFu) - 8) * xhi.y\n"
+"                + (float)((int)((w4 >> 20) & 0xFu) - 8) * xhi.z\n"
+"                + (float)((int)((w4 >> 28) & 0xFu) - 8) * xhi.w;\n"
+"        acc = fmaf(s, sc, acc);\n"
 "    }\n"
 "    acc = warp_sum(acc);\n"
 "    if (lane == 0) {\n"
@@ -348,9 +374,10 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    int i = threadIdx.x;\n"
 "    int h = blockIdx.x;\n"
 "    if (i >= half) return;\n"
-"    float freq  = 1.0f / powf(rope_theta, (float)(2 * i) / (float)head_dim);\n"
+"    float freq  = 1.0f / __powf(rope_theta, (float)(2 * i) / (float)head_dim);\n"
 "    float angle = (float)pos * freq;\n"
-"    float cs = cosf(angle), sn = sinf(angle);\n"
+"    float cs, sn;\n"
+"    __sincosf(angle, &sn, &cs);\n"
 "    if (h < n_heads) {\n"
 "        float *qh = q + h * head_dim;\n"
 "        float x1 = qh[i], x2 = qh[i + half];\n"
@@ -374,7 +401,7 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    }\n"
 "}\n"
 "\n"
-"/* Fused Q+K+V Group-32 INT4 MatVec (1 kernel launch instead of 3!) */\n"
+"/* Fused Q+K+V Group-32 INT4 MatVec (32-bit coalesced u32 + float4 loads, 8 weights/iter!) */\n"
 "__global__ void k_qkv_int4_g32(float *oq, float *ok, float *ov, const float * __restrict__ x,\n"
 "                               const u8 * __restrict__ qq4, const u16 * __restrict__ qsc, const u16 * __restrict__ qbias,\n"
 "                               const u8 * __restrict__ kq4, const u16 * __restrict__ ksc, const u16 * __restrict__ kbias,\n"
@@ -390,15 +417,25 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    else if (idx < q_dim + kv_dim) { r = idx - q_dim; out = ok; q4 = kq4; q4_sc = ksc; bias = kbias; }\n"
 "    else { r = idx - q_dim - kv_dim; out = ov; q4 = vq4; q4_sc = vsc; bias = vbias; }\n"
 "    int n_groups = K >> 5;\n"
-"    const u8  *row_q4 = q4    + (u64)r * (u64)(K >> 1);\n"
+"    const u32 *row_q4 = (const u32 *)(q4 + (u64)r * (u64)(K >> 1));\n"
 "    const u16 *row_sc = q4_sc + (u64)r * (u64)n_groups;\n"
+"    int grp0 = lane >> 2;\n"
+"    int sub  = lane & 3;\n"
 "    float acc = 0.0f;\n"
-"    int half_l = lane & 15;\n"
-"    int hi_bit = lane >> 4;\n"
-"    for (int g = 0; g < n_groups; g++) {\n"
-"        u8 b = row_q4[g * 16 + half_l];\n"
-"        int q = hi_bit ? ((b >> 4) - 8) : ((b & 0x0F) - 8);\n"
-"        acc = fmaf((float)q * fp16_to_fp32(row_sc[g]), x[g * 32 + lane], acc);\n"
+"    for (int g = grp0; g < n_groups; g += 8) {\n"
+"        u32 w4 = row_q4[g * 4 + sub];\n"
+"        float sc = fp16_to_fp32(row_sc[g]);\n"
+"        const float4 xlo = ((const float4 *)(x + g * 32))[sub];\n"
+"        const float4 xhi = ((const float4 *)(x + g * 32 + 16))[sub];\n"
+"        float s = (float)((int)(w4 & 0xFu) - 8) * xlo.x\n"
+"                + (float)((int)((w4 >> 8) & 0xFu) - 8) * xlo.y\n"
+"                + (float)((int)((w4 >> 16) & 0xFu) - 8) * xlo.z\n"
+"                + (float)((int)((w4 >> 24) & 0xFu) - 8) * xlo.w\n"
+"                + (float)((int)((w4 >> 4) & 0xFu) - 8) * xhi.x\n"
+"                + (float)((int)((w4 >> 12) & 0xFu) - 8) * xhi.y\n"
+"                + (float)((int)((w4 >> 20) & 0xFu) - 8) * xhi.z\n"
+"                + (float)((int)((w4 >> 28) & 0xFu) - 8) * xhi.w;\n"
+"        acc = fmaf(s, sc, acc);\n"
 "    }\n"
 "    acc = warp_sum(acc);\n"
 "    if (lane == 0) {\n"
@@ -407,15 +444,19 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    }\n"
 "}\n"
 "\n"
-"/* Register-Resident Online-Softmax GQA Attention (1 warp = 32 threads per head, ZERO __syncthreads!) */\n"
+"/* 4-Warp FlashDecoding Online-Softmax GQA Attention (48 warps across 12 heads = 4x parallelism!) */\n"
 "__global__ void k_gqa_attention(float *out, const float * __restrict__ q,\n"
 "                                const u16 * __restrict__ k_cache, const u16 * __restrict__ v_cache,\n"
 "                                float *att_scores, int n_heads, int n_kv_heads, int head_dim,\n"
 "                                const int *meta, int max_seq) {\n"
+"    __shared__ float s_m[4];\n"
+"    __shared__ float s_l[4];\n"
+"    __shared__ float s_o[4][128];\n"
 "    int pos = meta[1];\n"
 "    int h = blockIdx.x;\n"
-"    int lane = threadIdx.x;\n"
-"    if (h >= n_heads || lane >= 32) return;\n"
+"    int warp = threadIdx.x >> 5;\n"
+"    int lane = threadIdx.x & 31;\n"
+"    if (h >= n_heads) return;\n"
 "    int kv_mul = n_heads / n_kv_heads;\n"
 "    int kvh = h / kv_mul;\n"
 "    int kv_dim = n_kv_heads * head_dim;\n"
@@ -424,15 +465,15 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    float q0 = qh[lane], q1 = qh[lane + 32], q2 = qh[lane + 64], q3 = qh[lane + 96];\n"
 "    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;\n"
 "    float m = -1e30f, l = 0.0f;\n"
-"    for (int t = 0; t <= pos; t++) {\n"
+"    for (int t = warp; t <= pos; t += 4) {\n"
 "        u64 off = (u64)t * (u64)kv_dim + (u64)(kvh * head_dim);\n"
 "        const u16 *kh = k_cache + off;\n"
 "        float dot = q0 * fp16_to_fp32(kh[lane]) + q1 * fp16_to_fp32(kh[lane + 32])\n"
 "                  + q2 * fp16_to_fp32(kh[lane + 64]) + q3 * fp16_to_fp32(kh[lane + 96]);\n"
 "        float score = warp_sum(dot) * inv_sqrt;\n"
 "        float m_new = fmaxf(m, score);\n"
-"        float sc = expf(m - m_new);\n"
-"        float p  = expf(score - m_new);\n"
+"        float sc = __expf(m - m_new);\n"
+"        float p  = __expf(score - m_new);\n"
 "        l = l * sc + p;\n"
 "        m = m_new;\n"
 "        const u16 *vh = v_cache + off;\n"
@@ -441,15 +482,28 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "        o2 = fmaf(p, fp16_to_fp32(vh[lane + 64]), o2 * sc);\n"
 "        o3 = fmaf(p, fp16_to_fp32(vh[lane + 96]), o3 * sc);\n"
 "    }\n"
-"    float inv_l = 1.0f / l;\n"
-"    float *oh = out + h * head_dim;\n"
-"    oh[lane]      = o0 * inv_l;\n"
-"    oh[lane + 32] = o1 * inv_l;\n"
-"    oh[lane + 64] = o2 * inv_l;\n"
-"    oh[lane + 96] = o3 * inv_l;\n"
+"    if (lane == 0) { s_m[warp] = m; s_l[warp] = l; }\n"
+"    s_o[warp][lane]      = o0;\n"
+"    s_o[warp][lane + 32] = o1;\n"
+"    s_o[warp][lane + 64] = o2;\n"
+"    s_o[warp][lane + 96] = o3;\n"
+"    __syncthreads();\n"
+"    if (warp == 0) {\n"
+"        float gm = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));\n"
+"        float w0 = (s_l[0] > 0.0f) ? __expf(s_m[0] - gm) : 0.0f;\n"
+"        float w1 = (s_l[1] > 0.0f) ? __expf(s_m[1] - gm) : 0.0f;\n"
+"        float w2 = (s_l[2] > 0.0f) ? __expf(s_m[2] - gm) : 0.0f;\n"
+"        float w3 = (s_l[3] > 0.0f) ? __expf(s_m[3] - gm) : 0.0f;\n"
+"        float inv_l = 1.0f / (w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3]);\n"
+"        float *oh = out + h * head_dim;\n"
+"        oh[lane]      = (w0 * s_o[0][lane]      + w1 * s_o[1][lane]      + w2 * s_o[2][lane]      + w3 * s_o[3][lane])      * inv_l;\n"
+"        oh[lane + 32] = (w0 * s_o[0][lane + 32] + w1 * s_o[1][lane + 32] + w2 * s_o[2][lane + 32] + w3 * s_o[3][lane + 32]) * inv_l;\n"
+"        oh[lane + 64] = (w0 * s_o[0][lane + 64] + w1 * s_o[1][lane + 64] + w2 * s_o[2][lane + 64] + w3 * s_o[3][lane + 64]) * inv_l;\n"
+"        oh[lane + 96] = (w0 * s_o[0][lane + 96] + w1 * s_o[1][lane + 96] + w2 * s_o[2][lane + 96] + w3 * s_o[3][lane + 96]) * inv_l;\n"
+"    }\n"
 "}\n"
 "\n"
-"/* Fused 3-Plane Bit-Plane SwiGLU Gate + Up (256 threads = 16 rows x 16 threads/row = 8 bits/thread, shared-mem x) */\n"
+"/* Fused 3-Plane Bit-Plane SwiGLU Gate + Up (64 threads = 16 rows x 4 threads/row, 32-bit coalesced u32 loads + float4 sx!) */\n"
 "__global__ void k_fused_swiglu_bp3(float *hb, const float * __restrict__ x,\n"
 "                                   const u8 * __restrict__ gp0, const u8 * __restrict__ gp12, const u16 * __restrict__ gsc,\n"
 "                                   const u8 * __restrict__ up0, const u8 * __restrict__ up12, const u16 * __restrict__ usc,\n"
@@ -457,43 +511,46 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    __shared__ float sx[128];\n"
 "    int t = blockIdx.x;\n"
 "    int tid = threadIdx.x;\n"
-"    int r = tid >> 4;\n"
-"    int j = tid & 15;\n"
+"    int r = tid >> 2;\n"
+"    int j = tid & 3;\n"
 "    int n_groups = D >> 7;\n"
 "    float ag = 0.0f, au = 0.0f;\n"
 "    for (int g = 0; g < n_groups; g++) {\n"
-"        if (tid < 128) sx[tid] = x[g * 128 + tid];\n"
+"        sx[tid]      = x[g * 128 + tid];\n"
+"        sx[tid + 64] = x[g * 128 + tid + 64];\n"
 "        __syncthreads();\n"
 "        u64 tg = (u64)t * (u64)n_groups + (u64)g;\n"
-"        u32 gw0 = gp0[tg * 256 + r * 16 + j];\n"
-"        u32 gw1 = gp12[tg * 512 + r * 16 + j];\n"
-"        u32 gw2 = gp12[tg * 512 + 256 + r * 16 + j];\n"
-"        u32 uw0 = up0[tg * 256 + r * 16 + j];\n"
-"        u32 uw1 = up12[tg * 512 + r * 16 + j];\n"
-"        u32 uw2 = up12[tg * 512 + 256 + r * 16 + j];\n"
-"        const float *xg = sx + j * 8;\n"
-"        float sg = 0.0f, su = 0.0f;\n"
+"        u32 gw0 = ((const u32 *)(gp0  + tg * 256 + r * 16))[j];\n"
+"        u32 gw1 = ((const u32 *)(gp12 + tg * 512 + r * 16))[j];\n"
+"        u32 gw2 = ((const u32 *)(gp12 + tg * 512 + 256 + r * 16))[j];\n"
+"        u32 uw0 = ((const u32 *)(up0  + tg * 256 + r * 16))[j];\n"
+"        u32 uw1 = ((const u32 *)(up12 + tg * 512 + r * 16))[j];\n"
+"        u32 uw2 = ((const u32 *)(up12 + tg * 512 + 256 + r * 16))[j];\n"
+"        const float *xg = sx + j * 32;\n"
+"        float sg0 = 0.0f, sg1 = 0.0f, sg2 = 0.0f, sxsum = 0.0f;\n"
+"        float su0 = 0.0f, su1 = 0.0f, su2 = 0.0f;\n"
 "        #pragma unroll\n"
-"        for (int b = 0; b < 8; b++) {\n"
+"        for (int b = 0; b < 32; b++) {\n"
 "            float xv = xg[b];\n"
-"            int gq = (((gw0 >> b) & 1u) << 2) | (((gw1 >> b) & 1u) << 1) | ((gw2 >> b) & 1u);\n"
-"            int uq = (((uw0 >> b) & 1u) << 2) | (((uw1 >> b) & 1u) << 1) | ((uw2 >> b) & 1u);\n"
-"            sg = fmaf((float)(2 * gq - 7), xv, sg);\n"
-"            su = fmaf((float)(2 * uq - 7), xv, su);\n"
+"            sxsum += xv;\n"
+"            if ((gw0 >> b) & 1u) sg0 += xv;\n"
+"            if ((gw1 >> b) & 1u) sg1 += xv;\n"
+"            if ((gw2 >> b) & 1u) sg2 += xv;\n"
+"            if ((uw0 >> b) & 1u) su0 += xv;\n"
+"            if ((uw1 >> b) & 1u) su1 += xv;\n"
+"            if ((uw2 >> b) & 1u) su2 += xv;\n"
 "        }\n"
+"        float sg = 8.0f * sg0 + 4.0f * sg1 + 2.0f * sg2 - 7.0f * sxsum;\n"
+"        float su = 8.0f * su0 + 4.0f * su1 + 2.0f * su2 - 7.0f * sxsum;\n"
 "        ag = fmaf(sg, fp16_to_fp32(gsc[tg * 16 + r]), ag);\n"
 "        au = fmaf(su, fp16_to_fp32(usc[tg * 16 + r]), au);\n"
 "        __syncthreads();\n"
 "    }\n"
 "    ag += __shfl_xor_sync(0xFFFFFFFFu, ag, 1);\n"
 "    ag += __shfl_xor_sync(0xFFFFFFFFu, ag, 2);\n"
-"    ag += __shfl_xor_sync(0xFFFFFFFFu, ag, 4);\n"
-"    ag += __shfl_xor_sync(0xFFFFFFFFu, ag, 8);\n"
 "    au += __shfl_xor_sync(0xFFFFFFFFu, au, 1);\n"
 "    au += __shfl_xor_sync(0xFFFFFFFFu, au, 2);\n"
-"    au += __shfl_xor_sync(0xFFFFFFFFu, au, 4);\n"
-"    au += __shfl_xor_sync(0xFFFFFFFFu, au, 8);\n"
-"    if (j == 0) hb[t * 16 + r] = (ag / (1.0f + expf(-ag))) * au;\n"
+"    if (j == 0) hb[t * 16 + r] = (ag / (1.0f + __expf(-ag))) * au;\n"
 "}\n"
 "\n"
 "/* Dedicated Block-128 Unnormalized FWHT kernel (70 blocks x 128 threads, zero redundant work, captured in CUDA Graph) */\n"
@@ -507,39 +564,46 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    if (base + tid < N) x[base + tid] = sh[tid];\n"
 "}\n"
 "\n"
-"/* 3-Plane Bit-Plane Down Projection + Residual Add (256 threads = 16 rows x 16 threads/row = 8 bits/thread, shared-mem hb) */\n"
+"/* 2x Split-K 3-Plane Bit-Plane Down Projection + Residual Add (grid=(D/16, 2), 64 threads/block, 192 blocks = 2x SM occupancy!) */\n"
 "__global__ void k_matvec_bp3_add(float *x_out, const float * __restrict__ hb,\n"
 "                                 const u8 * __restrict__ dp0, const u8 * __restrict__ dp12, const u16 * __restrict__ dsc,\n"
 "                                 int D, int F) {\n"
 "    __shared__ float sh[128];\n"
 "    int t = blockIdx.x;\n"
+"    int split = blockIdx.y;\n"
 "    int tid = threadIdx.x;\n"
-"    int r = tid >> 4;\n"
-"    int j = tid & 15;\n"
+"    int r = tid >> 2;\n"
+"    int j = tid & 3;\n"
 "    int n_groups = F >> 7;\n"
+"    int g_mid = n_groups >> 1;\n"
+"    int g_start = split ? g_mid : 0;\n"
+"    int g_end   = split ? n_groups : g_mid;\n"
 "    float acc = 0.0f;\n"
-"    for (int g = 0; g < n_groups; g++) {\n"
-"        if (tid < 128) sh[tid] = hb[g * 128 + tid];\n"
+"    for (int g = g_start; g < g_end; g++) {\n"
+"        sh[tid]      = hb[g * 128 + tid];\n"
+"        sh[tid + 64] = hb[g * 128 + tid + 64];\n"
 "        __syncthreads();\n"
 "        u64 tg = (u64)t * (u64)n_groups + (u64)g;\n"
-"        u32 b0 = dp0[tg * 256 + r * 16 + j];\n"
-"        u32 b1 = dp12[tg * 512 + r * 16 + j];\n"
-"        u32 b2 = dp12[tg * 512 + 256 + r * 16 + j];\n"
-"        const float *hg = sh + j * 8;\n"
-"        float s = 0.0f;\n"
+"        u32 b0 = ((const u32 *)(dp0  + tg * 256 + r * 16))[j];\n"
+"        u32 b1 = ((const u32 *)(dp12 + tg * 512 + r * 16))[j];\n"
+"        u32 b2 = ((const u32 *)(dp12 + tg * 512 + 256 + r * 16))[j];\n"
+"        const float *hg = sh + j * 32;\n"
+"        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, hsum = 0.0f;\n"
 "        #pragma unroll\n"
-"        for (int b = 0; b < 8; b++) {\n"
-"            int q = (((b0 >> b) & 1u) << 2) | (((b1 >> b) & 1u) << 1) | ((b2 >> b) & 1u);\n"
-"            s = fmaf((float)(2 * q - 7), hg[b], s);\n"
+"        for (int b = 0; b < 32; b++) {\n"
+"            float hv = hg[b];\n"
+"            hsum += hv;\n"
+"            if ((b0 >> b) & 1u) s0 += hv;\n"
+"            if ((b1 >> b) & 1u) s1 += hv;\n"
+"            if ((b2 >> b) & 1u) s2 += hv;\n"
 "        }\n"
+"        float s = 8.0f * s0 + 4.0f * s1 + 2.0f * s2 - 7.0f * hsum;\n"
 "        acc = fmaf(s, fp16_to_fp32(dsc[tg * 16 + r]), acc);\n"
 "        __syncthreads();\n"
 "    }\n"
 "    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);\n"
 "    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);\n"
-"    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);\n"
-"    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);\n"
-"    if (j == 0) x_out[t * 16 + r] += acc;\n"
+"    if (j == 0) atomicAdd(&x_out[t * 16 + r], acc);\n"
 "}\n"
 "\n"
 "/* Vectorized 16-byte INT8 lm_head Argmax Stage 1 (4 warps/block, int4 coalesced loads) */\n"
@@ -751,7 +815,36 @@ typedef struct {
     CUgraph     decode_graph;
     CUgraphExec decode_graph_exec;
     int         graph_ready;
+    int         gpu_profile;
+    double      ev_ms[8]; /* 0:rmsnorm, 1:attn_lin, 2:rope_gqa, 3:ffn_gateup, 4:fwht_hb, 5:ffn_down, 6:lm_head, 7:embed */
+    int         ev_tokens;
+    CUevent     ev_pool[512];
+    int         ev_slot[256];
+    int         ev_count;
 } CudaRuntime;
+
+static void zllm_cuda_print_kernel_regs(CudaRuntime *cr) {
+    struct { const char *name; CUfunction fn; } list[] = {
+        {"k_rmsnorm",           cr->fn_rmsnorm},
+        {"k_qkv_int4_g32",      cr->fn_qkv_int4},
+        {"k_matvec_int4_g32",   cr->fn_matvec_int4},
+        {"k_rope_kv_store",     cr->fn_rope_kv_store},
+        {"k_gqa_attention",     cr->fn_gqa_attention},
+        {"k_fused_swiglu_bp3",  cr->fn_fused_swiglu_bp3},
+        {"k_fwht_128",          cr->fn_fwht_128},
+        {"k_matvec_bp3_add",    cr->fn_matvec_bp3_add},
+        {"k_lm_screen_p0",      cr->fn_lm_screen_p0},
+        {"k_lm_screen_refine",  cr->fn_lm_screen_refine},
+    };
+    printf("\n[gpu-regs] Kernel Register & Local-Memory (Spill) Report:\n");
+    for (int i = 0; i < (int)(sizeof(list)/sizeof(list[0])); i++) {
+        int regs = 0, lmem = 0, smem = 0;
+        cr->api.cuFuncGetAttribute(&regs, CU_FUNC_ATTRIBUTE_NUM_REGS, list[i].fn);
+        cr->api.cuFuncGetAttribute(&lmem, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, list[i].fn);
+        cr->api.cuFuncGetAttribute(&smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, list[i].fn);
+        printf("  %-22s | regs/thr=%2d | lmem(spill)=%3d B | smem=%4d B\n", list[i].name, regs, lmem, smem);
+    }
+}
 
 static CUdeviceptr zllm_cu_upload(CudaRuntime *cr, const void *host_ptr, size_t nbytes) {
     if (!host_ptr || nbytes == 0) return 0;

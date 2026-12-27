@@ -217,9 +217,12 @@ Our 3-plane dyadic Bit-Plane grid `{-7, -5, -3, -1, +1, +3, +5, +7} * scale_fp16
 ### 1-Step Logits Parity & Live Decode Speed (`qwen2.5-1.5b-h128-gptq-bp3.zllm`)
 
 - **1-Step Logits Parity (`"What is 2+2?"`, `V = 151,936`):**
-  - `zllm-run --gpu` vs PyTorch: `max_abs_diff = 0.4432`, `mean_abs_diff = 0.0652`, **`cos = 0.999618`**, `Top-1 = 17 vs 17`
+  - `zllm-run --gpu` vs PyTorch: `max_abs_diff = 0.4425`, `mean_abs_diff = 0.0651`, **`cos = 0.999621`**, `Top-1 = 17 vs 17`
   - `zllm-run` CPU vs PyTorch: `max_abs_diff = 0.5290`, `mean_abs_diff = 0.0837`, **`cos = 0.999370`**, `Top-1 = 17 vs 17`
   - `zllm-run --gpu` vs CPU: `max_abs_diff = 0.3072`, `mean_abs_diff = 0.0521`, **`cos = 0.999769`**, `Top-1 = 17 vs 17`
+- **OPT-V2 CUDA Kernel Profile (RTX 4050 `sm_89`, `0 B` local-memory spilling across all 10 kernels):**
+  - Vectorized 32-bit coalesced `u32` + `float4` INT4 Attention (`Attn QKV+O: 1.674 -> 1.094 ms/tok`), 64-thread `u32` Bit-Plane FFN (`FFN gate+up: 2.628 -> 2.225 ms/tok`, **`135.3 GB/s`** = `87%` of RTX 4050 GDDR6 peak), 2x Split-K `down_proj` (`1.724 -> 1.460 ms/tok`), and 4-warp FlashDecoding online-softmax GQA (`1.627 -> 1.360 ms/tok`).
+  - End-to-end effective GDDR6 bandwidth (`~590 MB/tok`): **`112.0 GB/s`** mean (`189.8 tok/s`) / **`116.3 GB/s`** peak (`197.2 tok/s`).
 - **Live Throughput (Intel Core i5-13420H + NVIDIA RTX 4050 6 GB, 5 runs on GPU):**
 
 | Backend & `lm_head` Setting | `tg64` Decode | `tg128` Decode | `fwht_128` Overhead | Memory |
@@ -228,7 +231,7 @@ Our 3-plane dyadic Bit-Plane grid `{-7, -5, -3, -1, +1, +3, +5, +7} * scale_fp16
 | **`zllm-run` CPU 8t (`lm=256, pin=4096`)** | — | **`44.31 tok/s`** | **`0.06 ms/tok`** (`0.27%`) | **`775.2 MiB`** |
 | **`zllm-run` CPU 8t (`lm=512, pin=8192`, `D_KL=0.0436`)** | — | **`43.14 tok/s`** (84 tok) | **`0.06 ms/tok`** (`0.26%`) | **`775.2 MiB`** |
 | `llama.cpp b13717 Q4_K_M` (RTX 4050 CUDA) | `144.56 ± 1.43 tok/s` | — | — | `1,065 MiB` VRAM |
-| **`zllm-run --gpu` (`lm=256, pin=4096`, 5 runs)** | **`144.95 ± 7.68 tok/s`** (`148.62` warm) | `136.75 ± 2.61 tok/s` | `~0.00 ms/tok` (`tg64`) | **`771.7 MiB` VRAM** |
-| **`zllm-run --gpu` (`lm=512, pin=8192`, 5 runs)** | **`144.27 ± 0.81 tok/s`** | `137.39 ± 7.13 tok/s` | `~0.00 ms/tok` (`tg64`) | **`771.7 MiB` VRAM** |
+| **`zllm-run --gpu` OPT-V2 (`lm=256, pin=4096`, 5 runs)** | **`182.23 ± 5.38 tok/s`** (`188.8` peak) | **`185.32 tok/s`** | `~0.00 ms/tok` | **`772.2 MiB` VRAM** |
+| **`zllm-run --gpu` OPT-V2 (`lm=512, pin=8192`, 5 runs)** | **`189.81 ± 4.59 tok/s`** (**`197.2` peak**, **+31.3%**) | **`189.48 tok/s`** | `~0.00 ms/tok` | **`772.2 MiB` VRAM** |
 
 > **Honest Quality Note:** On `qwen2.5-1.5b-h128-gptq-bp3.zllm` (`PPL 14.04`), prose, Python code snippets, and 3-bullet technical summaries are fluent with clean `<|im_end|>` stops and exact CPU/GPU parity. On delicate multi-step reasoning traps like the Bat-and-Ball word problem, 3.125-bit quantization on a 1.5B model can still slip relative to BF16 (`$0.30` vs BF16 `$0.05`).

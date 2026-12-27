@@ -70,7 +70,7 @@ Measured on real hardware with `Qwen/Qwen2.5-1.5B-Instruct` (see [`docs/BENCHMAR
 | **Document QA (RTX 4050 6 GB GPU, 3.9K tok)** | `llama.cpp` CUDA: `7.82 s` | **`0.51 s`** | **15.5x faster** |
 | **Long doc from disk (Tesla T4 GPU, 7.3K tok)** | `PyTorch` `1.59 s` / `vLLM` cold `8.99 s` / FP16 disk `199 MiB` | **`0.215 s`** (`30 MiB`) | **6.6x smaller**, **7.4x+ faster** |
 | **Standalone C decode (Intel i5 CPU, `H_128 + GPTQ bp3`)** | `llama.cpp` `Q4_K_M`: `39.49 tok/s` (`1,065 MiB`, `PPL 13.06`) | **`43.14 tok/s`** (`lm=512/pin=8192`) / **`44.31 tok/s`** (`lm=256/pin=4096`), `775 MiB`, **`PPL 14.04`** | **+9-12% faster, 290 MiB smaller** *(0-QAT, 6.8 min on RTX 4050)* |
-| **Standalone C + CUDA GPU (RTX 4050, `H_128 + GPTQ bp3`)** | `llama.cpp` CUDA `Q4_K_M`: `144.56 +/- 1.43 tok/s` (`1,065 MiB` VRAM) | **`144.27 +/- 0.81 tok/s`** (`lm=512/pin=8192`) / **`144.95 +/- 7.68 tok/s`** (`148.6` warm, `lm=256/pin=4096`), **`771.7 MiB` VRAM** | **Matches/beats `Q4_K_M` speed with 293 MiB less VRAM** *(CUDA Graphs, zero SDK)* |
+| **Standalone C + CUDA GPU (RTX 4050, `H_128 + GPTQ bp3`)** | `llama.cpp` CUDA `Q4_K_M`: `144.56 +/- 1.43 tok/s` (`1,065 MiB` VRAM) | **`189.81 +/- 4.59 tok/s`** (**`197.2` peak**, `tg128 = 189.5`, `lm=512/pin=8192`), **`772 MiB` VRAM** | **+31.3% faster, 293 MiB less VRAM** *(CUDA Graphs, zero SDK)* |
 
 ## Standalone C + CUDA engine (`zllm-run`)
 
@@ -82,7 +82,7 @@ curl -L -o qwen2.5-1.5b-h128-gptq-bp3.zllm https://huggingface.co/xabarquti/Qwen
 
 # Run on CPU (AVX2 / AVX-512: 43-44 tok/s on i5 laptop, fwht_128 = 0.06 ms/tok)
 ./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm -i --steps 128 --threads 8 --lm-tiles 512 --pin-tokens 8192
-# Run natively on NVIDIA CUDA GPU (RTX 4050: 144-149 tok/s tg64, 772 MiB VRAM)
+# Run natively on NVIDIA CUDA GPU (RTX 4050: 189.8 tok/s tg64 / 197.2 peak, 772 MiB VRAM)
 ./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm --gpu --chat --steps 128 --lm-tiles 512 --pin-tokens 8192 --prompt "Explain what a CPU cache is in one sentence."
 # Pure-C SSD document KV memory (7.25 ms load, 28x faster than cold prefill)
 ./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm --doc dossier.txt --save-kv dossier.kvr2

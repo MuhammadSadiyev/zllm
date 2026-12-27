@@ -1797,8 +1797,19 @@ static void zllm_cuda_launch_linear(CudaRuntime *cr, CUdeviceptr d_out, CUdevice
     }
 }
 
+static inline void zllm_ev_begin(CudaRuntime *cr, int rec) {
+    if (rec && cr->ev_count < 256) cr->api.cuEventRecord(cr->ev_pool[cr->ev_count * 2], cr->stream);
+}
+static inline void zllm_ev_end(CudaRuntime *cr, int rec, int slot) {
+    if (rec && cr->ev_count < 256) {
+        cr->api.cuEventRecord(cr->ev_pool[cr->ev_count * 2 + 1], cr->stream);
+        cr->ev_slot[cr->ev_count] = slot;
+        cr->ev_count++;
+    }
+}
+
 static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int compute_logits,
-                                   float rep_penalty, int pin_end) {
+                                   float rep_penalty, int pin_end, int rec_events) {
     const ZllmConfig *c = &mdl->cfg;
     int D = c->hidden_size, F = c->intermediate_size, V = c->vocab_size;
     int q_dim = c->num_heads * c->head_dim, kv_dim = c->num_kv_heads * c->head_dim;
@@ -1808,6 +1819,7 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
     int no_fwht = 0;
     int do_fwht = (c->ffn_hadamard == 128) ? 1 : 0;
 
+    zllm_ev_begin(cr, rec_events);
     {
         unsigned int grid = (unsigned int)((D + 255) / 256);
         if (cr->d_embed_q8) {
@@ -1818,13 +1830,18 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
             cr->api.cuLaunchKernel(cr->fn_embed_fp16, grid, 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
         }
     }
+    zllm_ev_end(cr, rec_events, 7);
 
     for (int l = 0; l < c->num_layers; l++) {
         const CudaLayer *cl = &cr->layers[l];
+        zllm_ev_begin(cr, rec_events);
         {
             void *args[] = { &cr->d_xb, &cr->d_x, (void *)&cl->in_norm, &D, &eps, &no_fwht };
             cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
         }
+        zllm_ev_end(cr, rec_events, 0);
+
+        zllm_ev_begin(cr, rec_events);
         if (cl->wq.is_q4 && cl->wk.is_q4 && cl->wv.is_q4) {
             unsigned int qkv_grid = (unsigned int)((q_dim + 2 * kv_dim + 3) / 4);
             void *args[] = {
@@ -1840,24 +1857,34 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
             zllm_cuda_launch_linear(cr, cr->d_k, cr->d_xb, &cl->wk, kv_dim, D, 0);
             zllm_cuda_launch_linear(cr, cr->d_v, cr->d_xb, &cl->wv, kv_dim, D, 0);
         }
+        zllm_ev_end(cr, rec_events, 1);
 
         size_t layer_bytes = (size_t)l * (size_t)max_seq * (size_t)kv_dim * 2;
         CUdeviceptr lk = cr->d_k_cache + layer_bytes;
         CUdeviceptr lv = cr->d_v_cache + layer_bytes;
+        zllm_ev_begin(cr, rec_events);
         {
             void *args[] = { &cr->d_q, &cr->d_k, &cr->d_v, &lk, &lv, &n_heads, &n_kv_heads, &head_dim, &cr->d_step_meta, &max_seq, &theta };
             cr->api.cuLaunchKernel(cr->fn_rope_kv_store, (unsigned int)n_heads, 1, 1, (unsigned int)(head_dim / 2), 1, 1, 0, cr->stream, args, NULL);
         }
         {
             void *args[] = { &cr->d_xb, &cr->d_q, &lk, &lv, &cr->d_att_scores, &n_heads, &n_kv_heads, &head_dim, &cr->d_step_meta, &max_seq };
-            cr->api.cuLaunchKernel(cr->fn_gqa_attention, (unsigned int)n_heads, 1, 1, 32, 1, 1, 0, cr->stream, args, NULL);
+            cr->api.cuLaunchKernel(cr->fn_gqa_attention, (unsigned int)n_heads, 1, 1, 128, 1, 1, 0, cr->stream, args, NULL);
         }
-        zllm_cuda_launch_linear(cr, cr->d_x, cr->d_xb, &cl->wo, D, q_dim, 1);
+        zllm_ev_end(cr, rec_events, 2);
 
+        zllm_ev_begin(cr, rec_events);
+        zllm_cuda_launch_linear(cr, cr->d_x, cr->d_xb, &cl->wo, D, q_dim, 1);
+        zllm_ev_end(cr, rec_events, 1);
+
+        zllm_ev_begin(cr, rec_events);
         {
             void *args[] = { &cr->d_xb, &cr->d_x, (void *)&cl->post_norm, &D, &eps, &do_fwht };
             cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
         }
+        zllm_ev_end(cr, rec_events, 0);
+
+        zllm_ev_begin(cr, rec_events);
         {
             void *args[] = {
                 &cr->d_hb, &cr->d_xb,
@@ -1865,27 +1892,38 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
                 (void *)&cl->w_up.p0,   (void *)&cl->w_up.p12,   (void *)&cl->w_up.sc,
                 &F, &D
             };
-            cr->api.cuLaunchKernel(cr->fn_fused_swiglu_bp3, (unsigned int)(F / 16), 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
+            cr->api.cuLaunchKernel(cr->fn_fused_swiglu_bp3, (unsigned int)(F / 16), 1, 1, 64, 1, 1, 0, cr->stream, args, NULL);
         }
+        zllm_ev_end(cr, rec_events, 3);
+
         if (do_fwht) {
+            zllm_ev_begin(cr, rec_events);
             void *args[] = { &cr->d_hb, &F };
             cr->api.cuLaunchKernel(cr->fn_fwht_128, (unsigned int)(F / 128), 1, 1, 128, 1, 1, 0, cr->stream, args, NULL);
+            zllm_ev_end(cr, rec_events, 4);
         }
+
+        zllm_ev_begin(cr, rec_events);
         {
             void *args[] = {
                 &cr->d_x, &cr->d_hb,
                 (void *)&cl->w_down.p0, (void *)&cl->w_down.p12, (void *)&cl->w_down.sc,
                 &D, &F
             };
-            cr->api.cuLaunchKernel(cr->fn_matvec_bp3_add, (unsigned int)(D / 16), 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
+            cr->api.cuLaunchKernel(cr->fn_matvec_bp3_add, (unsigned int)(D / 16), 2, 1, 64, 1, 1, 0, cr->stream, args, NULL);
         }
+        zllm_ev_end(cr, rec_events, 5);
     }
 
     if (!compute_logits) return;
+    zllm_ev_begin(cr, rec_events);
     {
         void *args[] = { &cr->d_xb, &cr->d_x, &cr->d_final_norm, &D, &eps, &no_fwht };
         cr->api.cuLaunchKernel(cr->fn_rmsnorm, 1, 1, 1, 256, 1, 1, 0, cr->stream, args, NULL);
     }
+    zllm_ev_end(cr, rec_events, 0);
+
+    zllm_ev_begin(cr, rec_events);
     int n_blocks = 512;
     if (cr->d_lm_p0 && cr->d_lm_p0_sc) {
         int n_tiles = V / 16;
@@ -1911,6 +1949,8 @@ static void zllm_cuda_enqueue_step(CudaRuntime *cr, const ZllmModel *mdl, int co
         void *args[] = { &cr->d_out_tok, &cr->d_blk_val, &cr->d_blk_id, &n_blocks };
         cr->api.cuLaunchKernel(cr->fn_lm_s2, 1, 1, 1, 1, 1, 1, 0, cr->stream, args, NULL);
     }
+    zllm_ev_end(cr, rec_events, 6);
+    if (rec_events) cr->ev_tokens++;
 }
 
 static int zllm_cuda_forward_token(CudaRuntime *cr, const ZllmModel *mdl, int token_id, int pos,
@@ -1925,22 +1965,26 @@ static int zllm_cuda_forward_token(CudaRuntime *cr, const ZllmModel *mdl, int to
     }
 
     if (!compute_logits) {
-        zllm_cuda_enqueue_step(cr, mdl, 0, rep_penalty, pin_end);
+        zllm_cuda_enqueue_step(cr, mdl, 0, rep_penalty, pin_end, 0);
         return -1;
     }
 
-    if (!cr->graph_ready) {
+    if (cr->gpu_profile) {
+        int rec = (cr->gpu_profile == 2) ? 1 : 0;
+        cr->ev_count = 0;
+        zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end, rec);
+    } else if (!cr->graph_ready) {
         if (cr->api.cuStreamBeginCapture_v2(cr->stream, 0) == CUDA_SUCCESS) {
-            zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end);
+            zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end, 0);
             if (cr->api.cuStreamEndCapture(cr->stream, &cr->decode_graph) == CUDA_SUCCESS &&
                 cr->api.cuGraphInstantiateWithFlags(&cr->decode_graph_exec, cr->decode_graph, 0) == CUDA_SUCCESS) {
                 cr->graph_ready = 1;
                 cr->api.cuGraphLaunch(cr->decode_graph_exec, cr->stream);
             } else {
-                zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end);
+                zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end, 0);
             }
         } else {
-            zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end);
+            zllm_cuda_enqueue_step(cr, mdl, 1, rep_penalty, pin_end, 0);
         }
     } else {
         cr->api.cuGraphLaunch(cr->decode_graph_exec, cr->stream);
@@ -1949,6 +1993,13 @@ static int zllm_cuda_forward_token(CudaRuntime *cr, const ZllmModel *mdl, int to
     int out_tok = 0;
     cr->api.cuMemcpyDtoHAsync_v2(&out_tok, cr->d_out_tok, sizeof(int), cr->stream);
     cr->api.cuStreamSynchronize(cr->stream);
+    if (cr->gpu_profile == 2 && cr->ev_count > 0) {
+        for (int i = 0; i < cr->ev_count; i++) {
+            float ms = 0.0f;
+            cr->api.cuEventElapsedTime(&ms, cr->ev_pool[i * 2], cr->ev_pool[i * 2 + 1]);
+            cr->ev_ms[cr->ev_slot[i]] += (double)ms;
+        }
+    }
     return out_tok;
 }
 
@@ -2009,6 +2060,7 @@ int main(int argc, char **argv) {
     float top_p       = 0.9f;
     uint32_t seed     = 42u;
     int   do_profile  = 0;
+    int   gpu_profile = 0;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_text = argv[++i];
@@ -2031,6 +2083,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--profile") == 0) do_profile = 1;
+        else if (strcmp(argv[i], "--gpu-profile") == 0) gpu_profile = 1;
     }
 #ifdef _OPENMP
     if (threads > 0) omp_set_num_threads(threads);
@@ -2311,8 +2364,13 @@ int main(int argc, char **argv) {
             if (prompt_text) { printf("OUTPUT: "); vocab_print_token(&mdl.vocab, next_tok); fflush(stdout); }
         }
         double t_d0 = zllm_now_ms();
+        if (gpu_profile) {
+            for (int i = 0; i < 512; i++) cr.api.cuEventCreate(&cr.ev_pool[i], 0);
+            zllm_cuda_print_kernel_regs(&cr);
+        }
         for (int s = 1; s < steps && n_gen < 2048 && !stopped; s++) {
             int win = (n_gen < 64) ? n_gen : 64;
+            if (gpu_profile) cr.gpu_profile = (s > 16) ? 2 : 1; /* 16-tok warmup, then CUDA Event record */
             next_tok = zllm_cuda_forward_token(&cr, &mdl, next_tok, pos++, 1, gen_ids + (n_gen - win), win, rep_penalty, pin_tokens);
             for (int k = 0; k < n_stop; k++) if (next_tok == stop_ids[k]) stopped = 1;
             if (stopped) break;
@@ -2325,6 +2383,28 @@ int main(int argc, char **argv) {
         double dec_tps = (n_gen > 1 && d_ms > 0.0) ? ((double)(n_gen - 1) * 1000.0 / d_ms) : 0.0;
         printf("[zllm-run] GPU Prefill: %d tok in %.1f ms (%.2f tok/s) | GPU Decode: %d tok in %.1f ms (%.2f tok/s)\n",
                n_prompt, p_ms, (double)n_prompt * 1000.0 / (p_ms > 1e-6 ? p_ms : 1.0), n_gen, d_ms, dec_tps);
+        if (gpu_profile && cr.ev_tokens > 0) {
+            double n = (double)cr.ev_tokens;
+            double tot = 0.0;
+            for (int i = 0; i < 8; i++) tot += cr.ev_ms[i] / n;
+            const char *names[8] = {
+                "k_rmsnorm (pre+post_fwht+final)",
+                "Attn QKV + O_proj (int4_g32)",
+                "RoPE + KV write + GQA Attention",
+                "FFN gate+up+SwiGLU (bp3)",
+                "k_fwht_128 (d_hb, 70x128)",
+                "FFN down_proj (bp3)",
+                "lm_head (Plane-0 + Stage-2)",
+                "Embed lookup (int8)"
+            };
+            printf("\n[gpu-profile] Averaged over %d decode tokens (after 16-tok warmup, graph_off):\n", cr.ev_tokens);
+            for (int i = 0; i < 8; i++) {
+                double m = cr.ev_ms[i] / n;
+                printf("  %-32s | %6.3f ms/tok | %5.1f%%\n", names[i], m, 100.0 * m / (tot > 1e-9 ? tot : 1.0));
+            }
+            printf("  %-32s | %6.3f ms/tok | 100.0%%\n", "SUM (GPU kernels only)", tot);
+            for (int i = 0; i < 512; i++) cr.api.cuEventDestroy_v2(cr.ev_pool[i]);
+        }
         cr.api.cuCtxDestroy_v2(cr.ctx);
         free(cr.layers); free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm);
         return 0;
