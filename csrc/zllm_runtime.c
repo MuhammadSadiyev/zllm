@@ -1287,9 +1287,9 @@ static void add_stop_token(RunState *s, int tok) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-                "Usage: %s <model.zllm> [--prompt \"Hello\"] [--chat] [--tokens \"1,2,3\"] "
-                "[--steps 64] [--threads 0] [--keep-ratio 1.0] [--lm-tiles 512] [--pin-tokens 8192] "
-                "[--repeat-penalty 1.10]\n",
+                "Usage: %s <model.zllm> [--prompt \"Hello\"] [--chat] [--interactive|-i] [--tokens \"1,2,3\"] "
+                "[--steps 64] [--ctx-size 2048] [--threads 0] [--keep-ratio 1.0] [--lm-tiles 256] "
+                "[--pin-tokens 4096] [--repeat-penalty 1.10] [--profile]\n",
                 argv[0]);
         return 1;
     }
@@ -1297,11 +1297,13 @@ int main(int argc, char **argv) {
     const char *prompt_text = NULL;
     const char *tokens_str  = NULL;
     int   use_chat    = 0;
+    int   interactive = 0;
     int   steps       = 64;
+    int   ctx_size    = 2048;
     int   threads     = 0;
     float keep_ratio  = 1.0f;
-    int   lm_tiles    = 512;
-    int   pin_tokens  = 8192;
+    int   lm_tiles    = 256;
+    int   pin_tokens  = 4096;
     float rep_penalty = 1.10f;
     int   do_profile  = 0;
 
@@ -1309,7 +1311,9 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt_text = argv[++i];
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens_str = argv[++i];
         else if (strcmp(argv[i], "--chat") == 0) use_chat = 1;
+        else if (strcmp(argv[i], "--interactive") == 0 || strcmp(argv[i], "-i") == 0) { interactive = 1; use_chat = 1; }
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ctx-size") == 0 && i + 1 < argc) ctx_size = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--keep-ratio") == 0 && i + 1 < argc) keep_ratio = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--lm-tiles") == 0 && i + 1 < argc) lm_tiles = atoi(argv[++i]);
@@ -1333,6 +1337,111 @@ int main(int argc, char **argv) {
         return 1;
     }
     double open_ms = zllm_now_ms() - t_open0;
+
+    if (interactive) {
+        if (!mdl.vocab.bytes || !mdl.vocab.offsets || !mdl.vocab.ranks) {
+            fprintf(stderr, "zllm-run: --interactive requires embedded vocab tables\n");
+            free(mdl.layers);
+            zllm_mmap_close(&mm);
+            return 1;
+        }
+        vocab_build_hash(&mdl.vocab);
+        int max_seq = (ctx_size > steps + 64) ? ctx_size : (steps + 64);
+        RunState state;
+        run_state_alloc(&state, &mdl.cfg, max_seq, keep_ratio, lm_tiles, pin_tokens, rep_penalty);
+        int im_start = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_start|>", 12);
+        int im_end   = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10);
+        add_stop_token(&state, mdl.cfg.eos_token_id);
+        add_stop_token(&state, im_end);
+        add_stop_token(&state, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|endoftext|>", 13));
+        add_stop_token(&state, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|eot_id|>", 10));
+
+        printf("[zllm-run] Interactive chat | ISA=%s | L=%d D=%d F=%d | ctx=%d | threads=%d | mmap=%.2f ms\n",
+               detect_simd_name(), mdl.cfg.num_layers, mdl.cfg.hidden_size, mdl.cfg.intermediate_size,
+               max_seq, omp_get_max_threads(), open_ms);
+        printf("[zllm-run] Type a message (or /reset to clear KV cache, /exit to quit).\n");
+
+        int pos = 0;
+        char line[4096];
+        int turn_toks[4096];
+        int gen_ids[2048];
+
+        for (;;) {
+            printf("\n> ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) break;
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+            if (len == 0) continue;
+            if (strcmp(line, "/exit") == 0 || strcmp(line, "exit") == 0 || strcmp(line, "quit") == 0) break;
+            if (strcmp(line, "/reset") == 0) {
+                pos = 0;
+                printf("[zllm-run] KV cache cleared.\n");
+                continue;
+            }
+
+            int n_turn = 0;
+            if (im_start >= 0 && im_end >= 0) {
+                turn_toks[n_turn++] = im_start;
+                n_turn += vocab_encode_bpe(&mdl.vocab, "user\n", turn_toks + n_turn, 4096 - n_turn);
+                n_turn += vocab_encode_bpe(&mdl.vocab, line, turn_toks + n_turn, 4096 - n_turn);
+                turn_toks[n_turn++] = im_end;
+                n_turn += vocab_encode_bpe(&mdl.vocab, "\n", turn_toks + n_turn, 4096 - n_turn);
+                turn_toks[n_turn++] = im_start;
+                n_turn += vocab_encode_bpe(&mdl.vocab, "assistant\n", turn_toks + n_turn, 4096 - n_turn);
+            } else {
+                n_turn = vocab_encode_bpe(&mdl.vocab, line, turn_toks, 4096);
+            }
+            if (pos + n_turn + steps + 8 >= max_seq) {
+                printf("[zllm-run] Context window reached (%d/%d); resetting KV cache.\n", pos, max_seq);
+                pos = 0;
+            }
+
+            double t_p0 = zllm_now_ms();
+            int next_tok = 0;
+            for (int i = 0; i < n_turn; i++) {
+                next_tok = forward_token(&mdl, &state, turn_toks[i], pos++, (i == n_turn - 1), NULL, 0);
+            }
+            double p_ms = zllm_now_ms() - t_p0;
+
+            int n_gen = 0;
+            if (steps > 0 && !is_stop_token(&state, next_tok)) {
+                gen_ids[n_gen++] = next_tok;
+                vocab_print_token(&mdl.vocab, next_tok);
+                fflush(stdout);
+            }
+            double t_d0 = zllm_now_ms();
+            for (int s = 1; s < steps && n_gen < 2048 && pos < max_seq - 4; s++) {
+                if (is_stop_token(&state, next_tok)) break;
+                int win = (n_gen < 64) ? n_gen : 64;
+                next_tok = forward_token(&mdl, &state, next_tok, pos++, 1, gen_ids + (n_gen - win), win);
+                if (is_stop_token(&state, next_tok)) break;
+                gen_ids[n_gen++] = next_tok;
+                vocab_print_token(&mdl.vocab, next_tok);
+                fflush(stdout);
+            }
+            double d_ms = zllm_now_ms() - t_d0;
+
+            if (im_end >= 0 && pos < max_seq - 2) {
+                forward_token(&mdl, &state, im_end, pos++, 0, NULL, 0);
+                int nl_tok[4];
+                int n_nl = vocab_encode_bpe(&mdl.vocab, "\n", nl_tok, 4);
+                for (int i = 0; i < n_nl && pos < max_seq - 1; i++) {
+                    forward_token(&mdl, &state, nl_tok[i], pos++, 0, NULL, 0);
+                }
+            }
+            double dec_tps = (n_gen > 1 && d_ms > 0.0) ? ((double)(n_gen - 1) * 1000.0 / d_ms) : 0.0;
+            printf("\n[prefill %d tok @ %.1f tok/s | decode %d tok @ %.1f tok/s | ctx %d/%d]\n",
+                   n_turn, (double)n_turn * 1000.0 / (p_ms > 1e-6 ? p_ms : 1.0),
+                   n_gen, dec_tps, pos, max_seq);
+        }
+
+        run_state_free(&state);
+        free(mdl.vocab.ht_ids);
+        free(mdl.layers);
+        zllm_mmap_close(&mm);
+        return 0;
+    }
 
     int prompt[4096];
     int n_prompt = 0;
