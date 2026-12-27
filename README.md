@@ -101,16 +101,19 @@ zllm index ./docs --out ./idx --backend llama-cpp --gguf model.gguf --ngl 99 --m
 
 # 2. Serve persistently on http://127.0.0.1:8000/v1 (zero per-request startup)
 zllm serve ./idx --ngl 99 --port 8000
+
+# 3. Multi-document (k > 1) RoPE-shifted KV composition (PyTorch CPU/GPU)
+zllm ask ./idx "Compare Project Aegis and Project Borealis." --top-k 2
 ```
 
 ---
 
-## Current Limitations & Roadmap (`v0.3` → `v1.0`)
+## Current Limitations & Roadmap (`v0.4` → `v1.0`)
 
-`zLLM` is a **modular systems and kernel engine** with a working `zllm index` / `zllm ask` / `zllm serve` CLI (`pytorch` + `llama-cpp` CPU/GPU backends, OpenAI-compatible HTTP API), not yet a monolithic standalone C++ replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
+`zLLM` is a **modular systems and kernel engine** with a working `zllm index` / `zllm ask` / `zllm serve` CLI (`pytorch` + `llama-cpp` CPU/GPU backends, OpenAI-compatible HTTP API, and multi-document `k > 1` RoPE-shifted KV composition), not yet a monolithic standalone C++ replacement for `llama.cpp` or `vLLM`. Specific caveats measured in our benchmarks:
 
-- **`lm_head` Screening Tail Distribution (`D_KL`):** Base `M = 512` Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) with mean Top-50 `D_KL = 0.0926`. Enabling the new **pinned top-8,192 BPE hot-token cache** (`--pin-tokens 8192`) cuts mean Top-50 `D_KL` to **`0.0436`** (`< 0.05`) with **99.50% Top-1 / 98.70% Top-5** (BF16 Stage-2) while still skipping **85.63% DRAM** (`67.08 MB`, `INT8 W8A16`).
-- **Single-Document Top-1 Prefill Scope:** Experiment 3 validates single-document (`k = 1`) KV-page loading with clean RoPE offsets. *`v0.2` roadmap:* multi-document (`k > 1`) CacheBlend-style selective recomputation + `llama.cpp` / `ggml` plugin integration backed by `io_uring` lookahead prefetching.
+- **`lm_head` Screening Tail Distribution (`D_KL`):** Base `M = 512` Plane-0 screening achieves **98.50% Top-1** (`INT8 W8A16`) with mean Top-50 `D_KL = 0.0926`. Enabling the **pinned top-8,192 BPE hot-token cache** (`--pin-tokens 8192`) cuts mean Top-50 `D_KL` to **`0.0436`** (`< 0.05`) with **99.50% Top-1 / 98.70% Top-5** (BF16 Stage-2) while still skipping **85.63% DRAM** (`67.08 MB`, `INT8 W8A16`).
+- **Multi-Document (`k > 1`) KV Composition (`v0.4`):** `zllm.kv_compose` composes multiple independently precomputed C2 pages in `< 1 ms` using exact abelian RoPE shifting (`R(delta) @ R(p) = R(p + delta)`) while preserving page 0's 4 BF16 attention sinks and stripping duplicate system prefixes. Selective CacheBlend boundary recomputation for tightly cross-dependent chunks and `llama.cpp` multi-slot composition are next on the roadmap.
 - **FFN 85% Tile Sparsity Validation:** Experiment 4A validates the hardware kernel latency (`0.258 ms`, `2.51×` over VNNI INT8) and exact 0-bit arithmetic equivalence of the 3-plane layout. Full end-to-end reasoning accuracy under 85% sparse FFN routing requires QAT/distillation calibration (*`v0.2` / `v1.0` roadmap*).
 
 ---

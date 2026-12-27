@@ -19,7 +19,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from .ffn_bench import run_ffn_benchmark
-from .kv_codec import NativeZstd, decode_kv_c2, encode_kv_c2, extract_kv_tensors
+from .kv_codec import (
+    N_SINKS,
+    NativeZstd,
+    decode_kv_c2,
+    decode_kv_c2_tensors_device,
+    encode_kv_c2,
+    extract_kv_tensors,
+)
+from .kv_compose import compose_kv_pages_to_cache
 from .llama_cpp_backend import (
     ManagedLlamaServer,
     index_docs_llama_cpp,
@@ -93,22 +101,26 @@ def build_tfidf_index(docs: List[Tuple[str, str]]) -> Dict[str, Any]:
     return {"idf": idf, "tfs": doc_tfs, "norms": doc_norms}
 
 
-def route_top_doc(query: str, tfidf: Dict[str, Any]) -> Tuple[str, float]:
-    """Return (best_doc_id, cosine_score) for `query` using the stored TF-IDF index."""
+def route_top_k_docs(query: str, tfidf: Dict[str, Any], top_k: int = 1) -> List[Tuple[str, float]]:
+    """Return top-`k` `(doc_id, cosine_score)` pairs sorted by descending TF-IDF similarity."""
     idf: Dict[str, float] = tfidf["idf"]
     q_counts = Counter(tokenize_terms(query))
     q_weights = {t: tf * idf.get(t, 1.0) for t, tf in q_counts.items()}
     q_norm = math.sqrt(sum(w * w for w in q_weights.values())) or 1.0
 
-    best_id = ""
-    best_score = -1.0
+    scored: List[Tuple[str, float]] = []
     for doc_id, d_counts in tfidf["tfs"].items():
         dot = sum(w * (d_counts[t] * idf.get(t, 1.0)) for t, w in q_weights.items() if t in d_counts)
         score = dot / (q_norm * tfidf["norms"].get(doc_id, 1.0))
-        if score > best_score:
-            best_score = score
-            best_id = doc_id
-    return best_id, float(best_score)
+        scored.append((doc_id, float(score)))
+    scored.sort(key=lambda item: item[1], reverse=True)
+    return scored[: max(1, top_k)]
+
+
+def route_top_doc(query: str, tfidf: Dict[str, Any]) -> Tuple[str, float]:
+    """Return (best_doc_id, cosine_score) for `query` using the stored TF-IDF index."""
+    hits = route_top_k_docs(query, tfidf, top_k=1)
+    return hits[0] if hits else ("", -1.0)
 
 
 def _format_prefix(doc_text: str, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:
@@ -313,12 +325,17 @@ def cmd_index(args: argparse.Namespace) -> int:
     else:
         tmp_page_file.replace(page_file)
 
+    sys_prefix_str = f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n"
+    sys_prefix_tokens = (
+        int(len(tokenizer(sys_prefix_str)["input_ids"])) if tokenizer is not None else N_SINKS
+    )
     manifest = {
-        "version": "0.2.2",
+        "version": "0.4.0",
         "backend": "pytorch",
         "model": args.model,
         "page_file": page_file.name,
         "max_cache_gb": args.max_cache_gb,
+        "system_prefix_tokens": sys_prefix_tokens,
         "docs": doc_meta,
         "tfidf": build_tfidf_index(docs),
     }
@@ -388,14 +405,18 @@ def cmd_ask(args: argparse.Namespace) -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     page_file = index_dir / manifest["page_file"]
 
+    top_k = max(1, int(getattr(args, "top_k", 1)))
     t_r0 = time.perf_counter()
-    doc_id, score = route_top_doc(args.question, manifest["tfidf"])
+    routed = route_top_k_docs(args.question, manifest["tfidf"], top_k=top_k)
     route_ms = (time.perf_counter() - t_r0) * 1000.0
+    doc_id, score = routed[0]
 
     # Update LRU timestamp on hit so active docs stay pinned under --max-cache-gb
-    if doc_id in manifest.get("docs", {}):
-        manifest["docs"][doc_id]["last_used"] = time.time()
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    now_ts = time.time()
+    for d_id, _ in routed:
+        if d_id in manifest.get("docs", {}):
+            manifest["docs"][d_id]["last_used"] = now_ts
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     if manifest.get("backend") == "llama-cpp":
         return _ask_llama_cpp(manifest, page_file, doc_id, score, route_ms, args)
@@ -404,24 +425,49 @@ def cmd_ask(args: argparse.Namespace) -> int:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     model_id = args.model or manifest["model"]
-    entry = manifest["docs"][doc_id]
+    dev_arg = getattr(args, "device", "auto")
+    if dev_arg == "auto":
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(dev_arg)
+    if dev.type == "cuda":
+        dtype = torch.bfloat16 if torch.cuda.get_device_capability(dev)[0] >= 8 else torch.float16
+    else:
+        dtype = torch.bfloat16
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype).to(dev)
     model.eval()
+    rope_theta = float(getattr(model.config, "rope_theta", 1_000_000.0))
+    default_sys_prefix = len(
+        tokenizer(f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n")["input_ids"]
+    )
+    skip_prefix = int(manifest.get("system_prefix_tokens") or default_sys_prefix)
     zstd = NativeZstd(level=3)
 
-    q_ids = tokenizer(_format_query(args.question), return_tensors="pt")["input_ids"]
+    q_ids = tokenizer(_format_query(args.question), return_tensors="pt")["input_ids"].to(dev)
+    selected_entries = [(d_id, sc, manifest["docs"][d_id]) for d_id, sc in routed]
+    max_page = max(int(e["aligned_len"]) for _, _, e in selected_entries)
 
-    with ODirectPageReader(page_file) as reader, torch.no_grad():
+    with ODirectPageReader(page_file, max_read_bytes=max(16 * 1024 * 1024, max_page + 65536)) as reader, torch.no_grad():
         t0 = time.perf_counter()
-        aligned_bytes = reader.pread_aligned(entry["offset"], entry["aligned_len"])
-        pkv, L_pref = decode_kv_c2(aligned_bytes, zstd=zstd)
+        kv_pages = []
+        for _, _, entry in selected_entries:
+            aligned_bytes = reader.pread_aligned(entry["offset"], entry["aligned_len"])
+            K_i, V_i, _ = decode_kv_c2_tensors_device(aligned_bytes, device=dev, dtype=dtype, zstd=zstd)
+            kv_pages.append((K_i, V_i))
+        pkv, L_pref, _ = compose_kv_pages_to_cache(
+            kv_pages, rope_theta=rope_theta, skip_prefix_tokens=skip_prefix
+        )
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
         load_ms = (time.perf_counter() - t0) * 1000.0
 
-        pos_ids = torch.arange(L_pref, L_pref + q_ids.shape[1], dtype=torch.long).unsqueeze(0)
+        pos_ids = torch.arange(L_pref, L_pref + q_ids.shape[1], device=dev, dtype=torch.long).unsqueeze(0)
         t1 = time.perf_counter()
         out_q = model(input_ids=q_ids, position_ids=pos_ids, past_key_values=pkv, use_cache=True)
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
         query_ms = (time.perf_counter() - t1) * 1000.0
 
         next_tok = out_q.logits[:, -1:, :].argmax(dim=-1)
@@ -433,7 +479,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         for _ in range(max(0, args.max_new_tokens - 1)):
             step_out = model(
                 input_ids=next_tok,
-                position_ids=torch.tensor([[cur_pos]], dtype=torch.long),
+                position_ids=torch.tensor([[cur_pos]], device=dev, dtype=torch.long),
                 past_key_values=cur_pkv,
                 use_cache=True,
             )
@@ -444,13 +490,17 @@ def cmd_ask(args: argparse.Namespace) -> int:
             gen_ids.append(tok_id)
             cur_pos += 1
             cur_pkv = step_out.past_key_values
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
         decode_ms = (time.perf_counter() - t2) * 1000.0
 
     answer = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-    print(f"\nSource: {doc_id} (score={score:.3f}, {L_pref} cached tokens, {entry['c2_mib']:.2f} MiB page)")
+    total_mib = sum(float(e["c2_mib"]) for _, _, e in selected_entries)
+    sources_str = ", ".join(f"{d_id}({sc:.3f})" for d_id, sc, _ in selected_entries)
+    print(f"\nSources ({len(selected_entries)}): {sources_str} | {L_pref} cached tokens, {total_mib:.2f} MiB, device={dev}")
     print(f"Answer: {answer}")
     print(
-        f"Timing: route {route_ms:.2f} ms | KV load+deq {load_ms:.1f} ms | "
+        f"Timing: route {route_ms:.2f} ms | KV load+compose {load_ms:.1f} ms | "
         f"query prefill {query_ms:.1f} ms | TTFT {load_ms + query_ms:.1f} ms | "
         f"decode {decode_ms:.1f} ms ({len(gen_ids)} tok)"
     )
@@ -482,6 +532,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         ngl=args.ngl,
         device=args.device,
         ctx_size=args.ctx_size,
+        top_k=args.top_k,
     )
 
 
@@ -512,6 +563,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--llama-server", default="llama-server", help="Path to llama-server binary")
     p_ask.add_argument("--threads", type=int, default=0, help="CPU threads for llama-server (0 = auto)")
     p_ask.add_argument("--ngl", type=int, default=0, help="GPU layers to offload in llama-server (0 = CPU-only, 99 = full GPU)")
+    p_ask.add_argument("--device", default="auto", help="PyTorch device: auto, cuda:0, or cpu")
+    p_ask.add_argument("--top-k", type=int, default=1, help="Number of KV pages to compose via RoPE shifting (pytorch backend)")
     p_ask.add_argument("--max-new-tokens", type=int, default=48, help="Maximum tokens to generate")
     p_ask.set_defaults(func=cmd_ask)
 
@@ -530,6 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--ngl", type=int, default=0, help="GPU layers to offload in llama-server (0 = CPU, 99 = full GPU)")
     p_srv.add_argument("--device", default="auto", help="PyTorch device: auto, cuda:0, or cpu")
     p_srv.add_argument("--ctx-size", type=int, default=4096, help="Context size for llama-server")
+    p_srv.add_argument("--top-k", type=int, default=1, help="Default top-k KV pages to compose per query (pytorch backend)")
     p_srv.set_defaults(func=cmd_serve)
     return parser
 

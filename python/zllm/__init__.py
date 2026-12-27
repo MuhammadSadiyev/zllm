@@ -14,9 +14,14 @@ from .kv_codec import (
     encode_kv_c2,
     extract_kv_tensors,
 )
+from .kv_compose import (
+    apply_rope_shift,
+    compose_kv_pages,
+    compose_kv_pages_to_cache,
+)
 from .nvme_store import ODirectPageReader, ODirectPageWriter
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -32,6 +37,9 @@ __all__ = [
     "decode_kv_c2",
     "decode_kv_c2_device",
     "decode_kv_c2_tensors_device",
+    "apply_rope_shift",
+    "compose_kv_pages",
+    "compose_kv_pages_to_cache",
     "ODirectPageReader",
     "ODirectPageWriter",
 ]

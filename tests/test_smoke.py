@@ -233,7 +233,7 @@ def test_openai_server_endpoints_and_sse_stream() -> None:
         def list_documents(self):
             return [{"id": "aegis.txt", "tokens": 1147, "page_mib": 5.12, "last_used": 1.0}]
 
-        def chat_complete(self, messages, max_tokens=128, doc_id_override=None):
+        def chat_complete(self, messages, max_tokens=128, doc_id_override=None, doc_ids_override=None, top_k=None):
             return {
                 "content": "Sendai",
                 "prompt_tokens": 1160,
@@ -295,3 +295,47 @@ def test_openai_server_endpoints_and_sse_stream() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_rope_shift_group_identity_and_multi_doc_compose() -> None:
+    from zllm.cli import route_top_k_docs
+    from zllm.kv_compose import apply_rope_shift, compose_kv_pages
+
+    torch.manual_seed(19)
+    K_raw = torch.randn((2, 2, 16, 128), dtype=torch.float32)
+
+    # Verify abelian group identity: R(delta) @ R(p) == R(p + delta)
+    K_p = apply_rope_shift(K_raw, delta=37, rope_theta=1_000_000.0)
+    K_p_then_d = apply_rope_shift(K_p, delta=125, rope_theta=1_000_000.0)
+    K_direct = apply_rope_shift(K_raw, delta=162, rope_theta=1_000_000.0)
+    assert float((K_p_then_d - K_direct).abs().max().item()) < 1e-4
+
+    # Verify exact inverse: R(-delta) @ R(delta) == I
+    K_inv = apply_rope_shift(K_p, delta=-37, rope_theta=1_000_000.0)
+    assert float((K_inv - K_raw).abs().max().item()) < 1e-5
+
+    # Verify 3-page composition shapes, sink preservation, and Value preservation
+    p0 = (torch.randn((2, 2, 32, 128), dtype=torch.bfloat16), torch.randn((2, 2, 32, 128), dtype=torch.bfloat16))
+    p1 = (torch.randn((2, 2, 40, 128), dtype=torch.bfloat16), torch.randn((2, 2, 40, 128), dtype=torch.bfloat16))
+    p2 = (torch.randn((2, 2, 28, 128), dtype=torch.bfloat16), torch.randn((2, 2, 28, 128), dtype=torch.bfloat16))
+
+    K_m, V_m, total_len, spans = compose_kv_pages([p0, p1, p2], rope_theta=1_000_000.0, skip_prefix_tokens=4)
+    expected_len = 32 + (40 - 4) + (28 - 4)
+    assert total_len == expected_len
+    assert K_m.shape == (2, 2, expected_len, 128)
+    assert V_m.shape == (2, 2, expected_len, 128)
+    assert torch.equal(K_m[:, :, :32, :], p0[0])
+    assert torch.equal(V_m[:, :, :32, :], p0[1])
+    assert torch.equal(V_m[:, :, 32:68, :], p1[1][:, :, 4:, :])
+    assert torch.equal(V_m[:, :, 68:, :], p2[1][:, :, 4:, :])
+    assert [s["rope_delta"] for s in spans] == [0, 28, 64]
+
+    # Verify top-k TF-IDF routing returns both relevant docs in order
+    tfidf = build_tfidf_index([
+        ("aegis.txt", "Project Aegis maritime robotics headquartered in Sendai budget 452M"),
+        ("borealis.txt", "Project Borealis cryogenic storage based in Trondheim budget 318M"),
+        ("cygnus.txt", "Project Cygnus optical interconnect fabric in Eindhoven"),
+    ])
+    top2 = route_top_k_docs("Compare Project Aegis and Project Borealis budgets", tfidf, top_k=2)
+    assert len(top2) == 2
+    assert {top2[0][0], top2[1][0]} == {"aegis.txt", "borealis.txt"}
