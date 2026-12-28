@@ -8,134 +8,121 @@
 
 <div align="center">
 
-<b>Fast local AI on CPUs, GPUs, and NVMe SSDs</b>
+**Fast local AI on everyday CPUs, 6 GB GPUs, and NVMe SSDs**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/MuhammadSadiyev/zllm/actions/workflows/ci.yml/badge.svg)](https://github.com/MuhammadSadiyev/zllm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/MuhammadSadiyev/zllm?color=brightgreen)](https://github.com/MuhammadSadiyev/zllm/releases/latest)
 
-[Benchmarks](docs/BENCHMARKS.md) / [Architecture & Roadmap](docs/ARCHITECTURE.md) / [Pretrained `.zllm` Weights](#ready-to-run-zllm-checkpoints-hugging-face-zero-qat) / [Technical Report](paper/zllm_tech_report.tex)
+[Why I Built zLLM](#why-i-built-zllm) · [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Models](#pretrained-zllm-models) · [Full Report](docs/BENCHMARKS.md)
 
 </div>
 
-## Description
+## Why I Built zLLM
 
-The goal of `zLLM` is to make local AI models fast on everyday laptops, servers, and GPUs with minimal setup.
+This project started with a fairly wild question: *is there any realistic way for an independent builder to compete with frontier labs like OpenAI, Google, or Anthropic?*
 
-It saves compressed document memory directly on your SSD (answering questions over long files **15x to 21x faster** without re-reading them), provides a drop-in OpenAI API server (`zllm serve`), and includes a standalone C engine (`zllm-run`) with its own `.zllm` single-file model format.
+Competing head-on with data-center compute is obviously out of the question. The only theoretical path was finding ways to make AI orders of magnitude (~1000×) cheaper. While exploring that direction on everyday hardware, it became clear that hitting 1000× on today's infrastructure isn't something you just solve overnight.
 
-## Quick start
+Still, chasing that constraint led to real systems ideas worth building: 0-QAT 3-bit bit-plane kernels, two-stage `lm_head` screening, and treating an NVMe SSD as persistent KV-cache memory instead of paying the prefill tax over and over. **zLLM** is the result of those experiments.
+
+Right now, zLLM is not a drop-in replacement for `llama.cpp` or `Ollama`. Those ecosystems are massive and battle-tested. My goal isn't to clone them—it's to push specific bottlenecks (memory bandwidth, quantization layout, and persistent KV storage) further than general-purpose engines currently do, and eventually build something genuinely better for running strong local AI on modest hardware.
+
+## What's Inside
+
+- **`zllm-run` (Standalone C + CUDA):** Zero-dependency C11 + OpenMP + dynamic NVRTC runtime (no Python, PyTorch, or CUDA SDK needed). Runs `Qwen2.5` (`0.5B`–`7B`) in a single `.zllm` file with 3.125-bit Bit-Plane FFN, Tensor Core `mma.sync` batch-verify, and lossless `--draft` speculative decoding.
+- **Persistent SSD KV-Cache (`KVC2` / `KVR2`):** Save compressed document KV states onto your SSD once and answer follow-up questions **15× to 21× faster** without re-reading the file.
+- **OpenAI API Server (`zllm serve`):** Drop-in server for Open WebUI, Continue, or Python SDK (works with `.zllm` or any GGUF via `--backend llama-cpp`).
+
+## Quick Start
+
+### 1. Run `Qwen2.5-7B` on a 6 GB Laptop GPU (`zllm-run`)
 
 ```bash
-git clone https://github.com/MuhammadSadiyev/zllm.git
-cd zllm
-make build
+git clone https://github.com/MuhammadSadiyev/zllm.git && cd zllm
+make build   # Windows: gcc -O3 -march=native -fopenmp csrc/zllm_runtime.c -o build/zllm-run.exe -lm
+
+# Download 7B (3.60 GiB) + optional 0.5B draft (296 MiB)
+curl -L -o qwen2.5-7b.zllm https://huggingface.co/xabarquti/Qwen2.5-7B-Instruct-zLLM/resolve/main/qwen2.5-7b-h128-gptq-bp3.zllm
+curl -L -o qwen2.5-0.5b.zllm https://huggingface.co/xabarquti/Qwen2.5-0.5B-Instruct-zLLM/resolve/main/qwen2.5-0.5b-h128-gptq-bp3.zllm
+
+# Standalone GPU (50.7 tok/s on RTX 4050, 3.60 GiB VRAM)
+./build/zllm-run qwen2.5-7b.zllm --gpu --chat --steps 256 --lm-tiles 512 --pin-tokens 8192 \
+  --prompt "Explain what a CPU cache is in one sentence."
+
+# Lossless speculative decoding (64.8 - 102.5 tok/s, 100% bit-exact, 3.99 GiB total VRAM)
+./build/zllm-run qwen2.5-7b.zllm --gpu --chat --steps 256 --lm-tiles 512 --pin-tokens 8192 \
+  --draft qwen2.5-0.5b.zllm --draft-k 5 \
+  --prompt "A bat and a ball cost \$1.10 in total. The bat costs \$1.00 more than the ball. How much does the ball cost?"
+```
+
+### 2. SSD Document Memory & OpenAI Server (`zllm`)
+
+```bash
 pip install -e ".[rag]"
+
+zllm index ./docs --out ./idx                                  # Index .txt / .md / .pdf once
+zllm ask ./idx "Where is Project Aegis-0000 headquartered?"    # Answer from SSD KV page
+zllm serve ./idx --port 8000                                   # OpenAI-compatible API
 ```
 
-Index a folder of `.txt`, `.md`, or `.pdf` files once and start asking questions (automatically downloads `Qwen/Qwen2.5-1.5B-Instruct` on first run):
-
-```bash
-# Index documents onto SSD once and ask questions
-zllm index ./docs --out ./idx
-zllm ask ./idx "Where is Project Aegis-0000 headquartered?"
-
-# Ask across multiple documents at once (RoPE-shifted KV composition)
-zllm ask ./idx "Compare Project Aegis and Project Borealis." --top-k 2
-
-# Launch an OpenAI-compatible server (Open WebUI, LM Studio, Continue, Python SDK)
-zllm serve ./idx --port 8000
-```
-
-For maximum CPU or CUDA GPU speed (`18.4x` CPU / `15.5x` GPU speedup), pass any local GGUF model with `--backend llama-cpp`:
-
-```bash
-zllm index ./docs --out ./idx --backend llama-cpp --gguf /path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf --ngl 99
-zllm serve ./idx --ngl 99 --port 8000
-```
+*(Pass `--backend llama-cpp --gguf /path/to/model.gguf --ngl 99` to use any local GGUF model with SSD KV paging.)*
 
 <p align="center">
-  <img src="docs/assets/zllm_benchmark_race.gif" alt="1x Real-Time Benchmark Visualization: zLLM (0.27s) vs llama.cpp (5.03s)" width="90%" />
+  <img src="docs/assets/zllm_benchmark_race.gif" alt="1x Real-Time Benchmark: zLLM (0.27s) vs llama.cpp (5.03s)" width="88%" />
   <br />
   <i>1x real-time document QA on an Intel Core i5 laptop: <b>zLLM (0.27s)</b> vs llama.cpp re-prefill (5.03s)</i>
 </p>
 
-## Key results
+## Benchmarks
 
-Measured on an everyday laptop (**Intel Core i5-13420H** + **NVIDIA RTX 4050 Laptop 6 GB**) and Tesla T4 (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for raw tables, kernel profiles, and reproducible scripts):
+Measured on one laptop (**Intel Core i5-13420H** + **NVIDIA RTX 4050 Laptop 6 GB**) against **`llama.cpp b13717`**. Full tables, kernel profiles, and reproducible scripts are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-### 1. SSD KV-Cache Document QA (`Qwen/Qwen2.5-1.5B-Instruct`)
+### Standalone Decode (`zllm-run` vs `llama.cpp`)
 
-| Workload | Baseline | zLLM | Improvement |
+| Model | Engine / Format | Size | GPU Base (`tg64`) | GPU + `0.5B` Draft | CPU `12t` (`tg64`) | WikiText-2 ΔPPL (vs BF16) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **1.5B** | **`zLLM` `bp3+H128`** | **775 MiB** | **189.8 tok/s** | 130.6 – 206.6 tok/s | **50.4 – 51.2 tok/s** | `+1.70` (`14.04`) |
+| **1.5B** | `llama.cpp` `Q3_K_M` / `Q4_K_M` | 786 / 1,065 MiB | 163.9 / 144.6 tok/s | *not measured* | 46.2 / 39.5 tok/s | `Q4`: `+0.72` (`13.06`) |
+| **3B** | **`zLLM` `bp3+H128`** | **1,436 MiB** | **105.8 tok/s** | **98.6 – 140.4 tok/s** | 25.1 tok/s | `+1.32` (`12.46`) |
+| **3B** | `llama.cpp` `Q3_K_M` / `Q4_K_M` | 1,517 / 2,007 MiB | 97.4 / 82.8 tok/s | *not measured* | **27.9** / 21.8 tok/s | *see BENCHMARKS.md* |
+| **7B** | **`zLLM` `bp3+H128`** | **3,687 MiB** | **50.7 tok/s** | **64.8 – 102.5 tok/s** | **15.2 tok/s** | **`+0.74`** (`10.23`) |
+| **7B** | `llama.cpp` `Q3_K_M` / `Q4_K_M` | 3,632 / 4,466 MiB | 47.1 / 36.6 tok/s | *not measured* | 11.5 / 9.0 tok/s | *see BENCHMARKS.md* |
+
+> **Fairness notes:**
+> - `zLLM` uses Plane-0 `lm_head` screening (`--lm-tiles 512 --pin-tokens 8192`: `98.0%` Top-1 agree, `D_KL = 0.0436`; pass `--lm-tiles 0` for exact `lm_head`), while `llama.cpp` evaluates the exact full `lm_head`.
+> - `GPU + 0.5B Draft` is 100% token-for-token bit-exact against `zLLM` Base (`temp=0.0`); `llama.cpp` also supports speculative decoding (not measured here).
+> - PPL is measured on identical non-overlapping `64×512` WikiText-2 windows from unpacked `.zllm` binaries (`GPTQ` calibrated on `64×512` WikiText-2 train). Separate strided `llama-perplexity` numbers are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#9e-separate-llama-perplexity-reference-strided--c-512---chunks-64--7b-live-prompt-summary).
+
+### SSD KV-Cache Document QA (`Qwen2.5-1.5B-Instruct`)
+
+| Hardware & Context | Baseline (Re-Prefill) | zLLM (SSD KV Page) | Speedup |
 | :--- | :--- | :--- | :--- |
-| **Document QA (Intel i5 laptop CPU, 1.2K tok)** | `llama.cpp` `Q4_K_M`: `5.03 s` | **`0.27 s`** | **18.4x faster** |
-| **Document QA (RTX 4050 6 GB GPU, 3.9K tok)** | `llama.cpp` CUDA: `7.82 s` | **`0.51 s`** | **15.5x faster** |
-| **Long doc from disk (Tesla T4 GPU, 7.3K tok)** | `PyTorch` `1.59 s` / `vLLM` cold `8.99 s` / FP16 disk `199 MiB` | **`0.215 s`** (`30 MiB`) | **6.6x smaller**, **7.4x+ faster** |
+| Intel i5 CPU (`1.2K` tok) | `llama.cpp Q4_K_M`: `5.03 s` | **`0.27 s`** | **18.4× faster** |
+| RTX 4050 6 GB GPU (`3.9K` tok) | `llama.cpp` CUDA: `7.82 s` | **`0.51 s`** | **15.5× faster** |
+| Tesla T4 GPU (`7.3K` tok) | `PyTorch` `1.59 s` / FP16 disk `199 MiB` | **`0.215 s`** (`30 MiB`) | **7.4× faster, 6.6× smaller** |
 
-### 2. Standalone C + CUDA Engine (`zllm-run`) vs. `llama.cpp b13717` (`1.5B / 3B / 7B`)
+## Pretrained `.zllm` Models
 
-Zero-QAT `SmoothQuant + H_128 + GPTQ bp3` (3.125-bit FFN, `int4_g32` Attention, `lm=512/pin=8192` screened `lm_head`*) with Tensor Core `mma.sync` batch-verify and optional lossless `0.5B` speculative decoding (`--draft`, **100% token-for-token bit-exact** vs `zllm-run` Base at `temp=0.0`):
+All checkpoints are zero-QAT (`SmoothQuant + H_128 + GPTQ bp3`), converted directly on a single RTX 4050 6 GB via [`scripts/export_h128_gptq_bp3.py`](scripts/export_h128_gptq_bp3.py):
 
-| Model | Engine / Format | Size / VRAM | GPU Base `tg64` | GPU Spec (`+0.5B`, bit-exact)** | CPU `12t` `tg64` | WikiText-2 PPL (`64x512` non-overlap, Δ vs BF16)*** |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **1.5B** | **`zLLM` `bp3+H128`** | **`775 MiB`** | **`189.8 tok/s`** (`+15.8%` vs Q3 / `+31.3%` vs Q4) | `130.6 - 206.6 tok/s` (`K=3`, `1.07 GiB`) | **`50.4 - 51.2 tok/s`** | **`14.04`** (BF16 `12.35`, **`+1.70`**) |
-| **1.5B** | `llama.cpp` `Q3_K_M` / `Q4_K_M` | `786` / `1,065 MiB` | `163.9` / `144.6 tok/s` | *not measured* | `46.2` / `39.5 tok/s` | `Q4_K_M`: `13.06` (`+0.72`) |
-| **3B** | **`zLLM` `bp3+H128`** | **`1,436 MiB`** | **`105.8 tok/s`** (`+8.6%` vs Q3 / `+27.7%` vs Q4) | **`98.6 - 140.4 tok/s`** (`K=4`, `1.73 GiB`) | `25.1 tok/s` (`-10%` vs Q3 / `+15%` vs Q4) | **`12.46`** (BF16 `11.14`, **`+1.32`**) |
-| **3B** | `llama.cpp` `Q3_K_M` / `Q4_K_M` | `1,517` / `2,007 MiB` | `97.4` / `82.8 tok/s` | *not measured* | `27.9` / `21.8 tok/s` | *see strided PPL table in BENCHMARKS.md* |
-| **7B** | **`zLLM` `bp3+H128`** | **`3,687 MiB`** | **`50.7 tok/s`** (`+7.7%` vs Q3 / `+38.7%` vs Q4) | **`64.8 - 102.5 tok/s`** (`K=5`, `3.99 GiB`) | **`15.2 tok/s`** (`+32.2%` vs Q3 / `+69.7%` vs Q4) | **`10.23`** (BF16 `9.49`, **`+0.74`**) |
-| **7B** | `llama.cpp` `Q3_K_M` / `Q4_K_M` | `3,632` / `4,466 MiB` | `47.1` / `36.6 tok/s` | *not measured* | `11.5` / `9.0 tok/s` | *see strided PPL table in BENCHMARKS.md* |
+| Model | Size | Convert Time (RTX 4050) | WikiText-2 PPL | Download |
+| :--- | ---: | ---: | ---: | :--- |
+| `Qwen2.5-0.5B-Instruct` *(Draft)* | 296 MiB | 2.7 min | - | [Hugging Face](https://huggingface.co/xabarquti/Qwen2.5-0.5B-Instruct-zLLM) |
+| `Qwen2.5-1.5B-Instruct` | 775 MiB | 6.8 min | 14.04 | [Hugging Face](https://huggingface.co/xabarquti/Qwen2.5-1.5B-Instruct-zLLM) |
+| `Qwen2.5-3B-Instruct` | 1,436 MiB | 12.1 min | 12.46 | [Hugging Face](https://huggingface.co/xabarquti/Qwen2.5-3B-Instruct-zLLM) |
+| `Qwen2.5-7B-Instruct` | 3,687 MiB | 13.5 min | 10.23 | [Hugging Face](https://huggingface.co/xabarquti/Qwen2.5-7B-Instruct-zLLM) |
 
-*\*`lm_head` screening caveat: `llama.cpp` evaluates the exact full `152K`-vocab `lm_head` on every token, whereas `zLLM` uses Plane-0 screening (`--lm-tiles 512 --pin-tokens 8192`: skips ~85% of vocab, `98.0%` Top-1 agree, `D_KL = 0.0436`). Exact full `lm_head` is available via `--lm-tiles 0`.*
-*\*\*Speculative decoding note: `GPU Spec` is compared against `zLLM` Base (not `llama.cpp` Base, since `llama.cpp` also supports speculative decoding). On `1.5B`, a `0.5B` draft only speeds up high-acceptance prompts (`P1: 206.6 tok/s`) and can be slower on low-acceptance technical prompts (`P3: 130.6 tok/s`); on `7B`, it speeds up all 3 tested prompts (`+29%` to `+102%`).*
-*\*\*\*PPL methodology note: All `zLLM` and BF16 PPL values use identical non-overlapping `64 x 512` windows (`ctx=512, stride=512`, exact `lm_head` in PyTorch, GPTQ calibrated on `64 x 512` WikiText-2 train). `llama-perplexity -c 512 --chunks 64` uses strided/overlapping windows, so its raw numbers are reported separately in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#9-full-qwen25-family-05b--15b--3b--7b-avx2-cpu-attention-tensor-core-mmasync--llamacpp-baselines-v090).*
+## Current Limitations
 
-### Current Limitations
+- **Architectures:** `zllm-run` currently supports `Qwen2 / Qwen2.5` (`hidden_size` and `intermediate_size` divisible by `128`). For Llama-3, Gemma, Mistral, or MoE, use `zllm --backend llama-cpp`.
+- **Cold prefill:** Tensor Core Chunk-8 prefill is `3×–4×` faster than `zLLM v0.8` (`653–863 tok/s` on 1.5B, `158–203 tok/s` on 7B), but `llama.cpp` cuBLAS GEMM is still much faster on long cold GPU prefills.
+- **Hardware:** `zllm-run` targets `x86_64` (AVX2 / AVX-512) and NVIDIA CUDA (`sm_80+`). Apple Metal and Vulkan are not yet implemented.
 
-- **Supported architectures in `zllm-run`:** Currently `Qwen2 / Qwen2.5` (with `hidden_size` and `intermediate_size` divisible by `128`). Llama-3, Gemma, Mistral, and MoE models are not yet supported in `.zllm` (use `--backend llama-cpp` for SSD KV-cache RAG on arbitrary GGUF models).
-- **Cold prompt prefill:** Tensor Core Chunk-8 prefill speeds up `zllm-run` by `3x-4x` over `v0.8` (`653-863 tok/s` on 1.5B, `158-203 tok/s` on 7B), but `llama.cpp` cuBLAS GEMM remains much faster on long cold GPU prefills (use `zLLM` `KVR2` SSD KV pages for repeated document queries).
-- **Windows / Linux build:** Run `make build` on Linux/macOS (`./build/zllm-run`) or `gcc -O3 -march=native -fopenmp csrc/zllm_runtime.c -o build/zllm-run.exe -lm` on Windows.
+## Docs & Contributing
 
-## Standalone C + CUDA engine (`zllm-run`)
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md): Raw benchmark logs, CUDA kernel register/spill profiles, and methodology
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): `.zllm` v1 binary layout, `KVC2` KV pages, Bit-Plane FFN, and roadmap
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): PRs, bug reports, and hardware numbers ([Issue #1](https://github.com/MuhammadSadiyev/zllm/issues/1)) are welcome
 
-`zLLM` includes a zero-dependency C11 + OpenMP + dynamic CUDA Driver API/NVRTC runtime (`build/zllm-run`, no Python, PyTorch, Visual Studio, or 4 GB CUDA Toolkit required) and a 64-byte aligned `.zllm` single-file format (SmoothQuant + Block-128 Hadamard `fwht_128` + 3-plane Bit-Plane FFN, group-32 `INT4` Attention, `FP16` KV cache, embedded BPE tokenizer, `KVR2` SSD KV-page save/load, `lm_head` Plane-0 screening, and Tensor Core `mma.sync` batch-verify/prefill).
-
-### Ready-to-run `.zllm` checkpoints (Hugging Face, zero-QAT)
-
-- **0.5B (Draft):** [`xabarquti/Qwen2.5-0.5B-Instruct-zLLM`](https://huggingface.co/xabarquti/Qwen2.5-0.5B-Instruct-zLLM) (`296 MiB`)
-- **1.5B:** [`xabarquti/Qwen2.5-1.5B-Instruct-zLLM`](https://huggingface.co/xabarquti/Qwen2.5-1.5B-Instruct-zLLM) (`775 MiB`, `PPL 14.04`)
-- **3B:** [`xabarquti/Qwen2.5-3B-Instruct-zLLM`](https://huggingface.co/xabarquti/Qwen2.5-3B-Instruct-zLLM) (`1,436 MiB`, `PPL 12.46`)
-- **7B:** [`xabarquti/Qwen2.5-7B-Instruct-zLLM`](https://huggingface.co/xabarquti/Qwen2.5-7B-Instruct-zLLM) (`3,687 MiB`, `PPL 10.23`, fits 100% in 6 GB VRAM)
-
-```bash
-# Download 7B (3.60 GiB, PPL 10.23) + 0.5B draft (296 MiB)
-curl -L -o qwen2.5-7b-h128-gptq-bp3.zllm https://huggingface.co/xabarquti/Qwen2.5-7B-Instruct-zLLM/resolve/main/qwen2.5-7b-h128-gptq-bp3.zllm
-curl -L -o qwen2.5-0.5b-h128-gptq-bp3.zllm https://huggingface.co/xabarquti/Qwen2.5-0.5B-Instruct-zLLM/resolve/main/qwen2.5-0.5b-h128-gptq-bp3.zllm
-
-# Run 7B on NVIDIA CUDA GPU (50.7 tok/s standalone, 3.60 GiB VRAM)
-./build/zllm-run qwen2.5-7b-h128-gptq-bp3.zllm --gpu --chat --steps 256 --lm-tiles 512 --pin-tokens 8192 --prompt "Explain what a CPU cache is in one sentence."
-
-# Lossless speculative decoding on GPU (64.8 - 102.5 tok/s on RTX 4050 6 GB, 100% bit-exact)
-./build/zllm-run qwen2.5-7b-h128-gptq-bp3.zllm --gpu --chat --steps 256 --lm-tiles 512 --pin-tokens 8192 --draft qwen2.5-0.5b-h128-gptq-bp3.zllm --draft-k 5 --prompt "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Show step by step."
-
-# Run 1.5B on CPU (50-51 tok/s on i5-13420H) or pure-C SSD document KV memory
-./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm -i --steps 128 --threads 12 --lm-tiles 512 --pin-tokens 8192
-./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm --doc dossier.txt --save-kv dossier.kvr2
-./build/zllm-run qwen2.5-1.5b-h128-gptq-bp3.zllm --load-kv dossier.kvr2 --prompt "Where is Project Aegis headquartered?"
-```
-
-> **Note:** Our zero-swap streaming converter (`scripts/export_h128_gptq_bp3.py`) converts `0.5B / 1.5B / 3B / 7B` directly from Hugging Face `safetensors` shards on a single RTX 4050 6 GB laptop in **2.7 / 6.8 / 12.1 / 13.5 minutes** (0 QAT). See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#9-full-qwen25-family-05b--15b--3b--7b-avx2-cpu-attention-tensor-core-mmasync--llamacpp-baselines-v090) for full tables and honest quality notes.
-
-## Documentation
-
-- [Benchmarks & Charts](docs/BENCHMARKS.md) (`llama.cpp`, `vLLM`, `PyTorch`, QAT pilot)
-- [Architecture & Roadmap](docs/ARCHITECTURE.md) (`KVC2`, Bit-Plane FFN, `lm_head` screening, `.zllm` v1)
-- [Reproducible Benchmark Scripts](benchmarks/) (`bench_kv_prefill.py`, `bench_lm_head.py`, `bench_vllm_vs_zllm.py`)
-- [Technical Report (LaTeX / Typst)](paper/)
-
-## Contributing
-
-Pull requests, bug reports, and hardware benchmarks are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) or post your CPU/GPU numbers in [Issue #1](https://github.com/MuhammadSadiyev/zllm/issues/1).
-
-## License
-
-Apache License 2.0 - see [`LICENSE`](LICENSE).
+Apache License 2.0 (see [`LICENSE`](LICENSE)).
