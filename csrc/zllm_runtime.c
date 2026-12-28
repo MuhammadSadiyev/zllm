@@ -2679,8 +2679,8 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Usage: %s <model.zllm> [--prompt \"Hello\"] [--doc file.txt] [--save-kv page.kvr2] "
                 "[--load-kv page.kvr2] [--chat] [--interactive|-i] [--tokens \"1,2,3\"] "
-                "[--steps 64] [--ctx-size 2048] [--threads 0] [--keep-ratio 1.0] [--lm-tiles 256] "
-                "[--pin-tokens 4096] [--repeat-penalty 1.10] [--temp 0.0] [--top-p 0.9] [--seed 42] [--profile]\n",
+                "[--steps 64] [--ctx-size 2048] [--threads 0] [--keep-ratio 1.0] [--lm-tiles 512] "
+                "[--pin-tokens 8192] [--repeat-penalty 1.10] [--temp 0.0] [--top-p 0.9] [--seed 42] [--profile]\n",
                 argv[0]);
         return 1;
     }
@@ -2700,8 +2700,8 @@ int main(int argc, char **argv) {
     int   ctx_size    = 2048;
     int   threads     = 0;
     float keep_ratio  = 1.0f;
-    int   lm_tiles    = 256;
-    int   pin_tokens  = 4096;
+    int   lm_tiles    = 512;
+    int   pin_tokens  = 8192;
     float rep_penalty = 1.10f;
     float temp        = 0.0f;
     float top_p       = 0.9f;
