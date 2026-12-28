@@ -4,16 +4,13 @@
   <img src="assets/benchmarks_v0_1.png" alt="zLLM Verified Hardware Benchmarks" width="100%" />
 </p>
 
-## Hardware & Software Environment
+## Hardware & Software Environments
 
-| Component | Measured Specification |
-| :--- | :--- |
-| **OS / Kernel** | Linux `6.12.117+` (`x86_64`, glibc 2.36) inside KVM VM |
-| **CPU** | 2 vCPUs — AMD EPYC 9B45 (Zen 5: `avx2`, `fma`, `avx512f`, `avx512_vnni`, `avx512_vpopcntdq`, `avx512_bf16`) |
-| **Memory & Cache** | 7.76 GiB RAM (CPU-only), 32 MiB L3 cache |
-| **Storage** | 20 GiB `virtio-blk` volume (XFS), accessed via Linux `O_DIRECT` + `posix_memalign` (64 KiB aligned) |
-| **Compiler & Runtime** | `gcc -O3 -march=native -fopenmp`, `libzstd.so.1` (v1.5.4), PyTorch `2.16.0+cpu`, `transformers 5.27.1` |
-| **Evaluation Model** | `Qwen/Qwen2.5-1.5B-Instruct` (`28` layers, `d=1536`, `d_ff=8960`, 12Q/2KV GQA, `V=151,936`, BF16) |
+> **Latest Results (`v0.9.0`):** Jump directly to [Section 9](#9-full-qwen25-family-05b--15b--3b--7b-avx2-cpu-attention-tensor-core-mmasync--llamacpp-baselines-v090) for the current `0.5B / 1.5B / 3B / 7B` standalone C/CUDA numbers and `llama.cpp b13717` (`Q3_K_M` & `Q4_K_M`) baselines. Sections 1-8 preserve the chronological benchmark log from `v0.1` through `v0.8.2`.
+
+- **Sections 1-3 (`v0.1` AVX-512 & `O_DIRECT` KV):** Linux `6.12.117+` KVM VM, 2 vCPUs AMD EPYC 9B45 (Zen 5 `avx512_vpopcntdq`), 7.76 GiB RAM, `virtio-blk` XFS `O_DIRECT`, `gcc -O3 -march=native -fopenmp`, `libzstd 1.5.4`.
+- **Sections 4, 7b, 8, 9 (Commodity Laptop):** Windows `x86_64`, Intel Core i5-13420H (8C/12T, AVX2 + VNNI), 16 GiB RAM, NVIDIA GeForce RTX 4050 Laptop GPU (`sm_89`, 6 GiB GDDR6), `llama.cpp b13717`.
+- **Sections 5-7 (Cloud GPUs):** NVIDIA Tesla T4 (15 GiB, `sm_75`), NVIDIA A100-SXM4-40GB / 80GB (`sm_80`).
 
 ---
 
@@ -242,7 +239,7 @@ Our 3-plane dyadic Bit-Plane grid `{-7, -5, -3, -1, +1, +3, +5, +7} * scale_fp16
 
 ### 9a. Zero-QAT `SmoothQuant + H_128 + GPTQ bp3` Scaling (`RTX 4050 6 GB`)
 
-All four models were exported directly from Hugging Face `safetensors` shards on a single 6 GB laptop RTX 4050 (`scripts/export_h128_gptq_bp3.py`, zero QAT, layer-by-layer streaming) and verified on the **real unpacked `.zllm` binary** using identical non-overlapping `64 x 512` WikiText-2 windows:
+All four models were exported directly from Hugging Face `safetensors` shards on a single 6 GB laptop RTX 4050 (`scripts/export_h128_gptq_bp3.py`, zero QAT, layer-by-layer streaming, GPTQ calibrated on `64 x 512` WikiText-2 `train`) and verified on the **real unpacked `.zllm` binary** (exact `lm_head` in PyTorch) using identical non-overlapping `64 x 512` WikiText-2 `test` windows:
 
 | Model | `.zllm` Size | Convert Time (RTX 4050) | Peak VRAM | BF16 PPL (`64x512`) | Real `.zllm` PPL (GPU FP) | Real `.zllm` PPL (CPU `int8_g128`) | ΔPPL (vs BF16) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -255,9 +252,9 @@ All four models were exported directly from Hugging Face `safetensors` shards on
 
 Replacing scalar group-32 activation quantization and 3 separate Q/K/V OpenMP regions with AVX2 `quant_act_g32_avx2`, 4-row `_mm256_maddubs_epi16` + F16C `_mm_cvtph_ps`, and fused single-region QKV (`1-step` CPU logits parity `cos = 0.999403`, `Top-1 = 17 vs 17`):
 
-- **`1.5B` CPU `12t` (`i5-13420H`):** `attn` dropped from `7.19 ms` to **`5.13 - 5.19 ms`** (`-27.8%`), pushing decode to **`50.43 tok/s`** (`lm=512/pin=8192`) and **`51.15 tok/s`** (`lm=256/pin=4096`) — **`+27.7%` to `+29.5%` faster than `llama.cpp Q4_K_M` (`39.49 tok/s`)**.
-- **`3B` CPU `12t` (`lm=512/pin=8192`):** **`25.09 tok/s`** (`+15.0%` vs `llama.cpp Q4_K_M 21.83 tok/s`).
-- **`7B` CPU `12t` (`lm=512/pin=8192`):** **`15.22 tok/s`** (`+69.7%` vs `llama.cpp Q4_K_M 8.97 tok/s`, `+32.2%` vs `Q3_K_M 11.51 tok/s`).
+- **`1.5B` CPU `12t` (`i5-13420H`):** `attn` dropped from `7.19 ms` to **`5.13 - 5.19 ms`** (`-27.8%`), pushing decode to **`50.43 tok/s`** (`lm=512/pin=8192`) and **`51.15 tok/s`** (`lm=256/pin=4096`), **`+10.8%` faster than `llama.cpp Q3_K_M` (`46.17 tok/s`)** and **`+27.7%` to `+29.5%` faster than `Q4_K_M` (`39.49 tok/s`)**.
+- **`3B` CPU `12t` (`lm=512/pin=8192`):** **`25.09 tok/s`** (`-10.0%` vs `llama.cpp Q3_K_M 27.89 tok/s`, `+15.0%` vs `Q4_K_M 21.83 tok/s`).
+- **`7B` CPU `12t` (`lm=512/pin=8192`):** **`15.22 tok/s`** (`+32.2%` vs `llama.cpp Q3_K_M 11.51 tok/s`, `+69.7%` vs `Q4_K_M 8.97 tok/s`).
 
 ### 9c. Tensor Core `mma.sync.aligned.m16n8k16` Batch-Verify & Chunk-8 Prefill (`csrc/zllm_cuda.h`)
 
@@ -277,19 +274,19 @@ Dequantizing `bp3`, `int4_g32`, and `lm_head` Plane-0 weights once per tile via 
 
 ### 9d. Head-to-Head Speed: `zLLM` vs. `llama.cpp b13717` (`i5-13420H` + `RTX 4050 6 GB`)
 
-All `llama.cpp` models (including `7B-Q4_K_M`, `4,466 MiB`) fit fully on GPU (`-ngl 99`) via `llama-bench.exe -p 0 -n 64 -r 3`:
+All `llama.cpp` models (including `7B-Q4_K_M`, `4,466 MiB`) fit fully on GPU (`-ngl 99`) via `llama-bench.exe -p 0 -n 64 -r 3`. Note that `llama.cpp` evaluates the exact full `lm_head`, whereas `zLLM` uses Plane-0 screening (`lm=512/pin=8192`, `98.0%` Top-1 agree, `D_KL = 0.0436`), and `llama.cpp` speculative decoding was not measured here:
 
 | Model | Engine / Format | File Size | GPU `tg64` (Base) | GPU `Spec` (`+0.5B`, bit-exact) | CPU `12t` `tg64` |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **1.5B** | **`zLLM` `bp3+H128`** | **`775.2 MiB`** | **`189.8 tok/s`** | **up to `206.6 tok/s`** (`K=3`, P1) | **`50.4 - 51.2 tok/s`** |
-| **1.5B** | `llama.cpp` `Q3_K_M` | `786.0 MiB` | `163.9 tok/s` | - | `46.2 tok/s` |
-| **1.5B** | `llama.cpp` `Q4_K_M` | `1,065.0 MiB` | `144.6 tok/s` | - | `39.5 tok/s` |
-| **3B** | **`zLLM` `bp3+H128`** | **`1,436.1 MiB`** | **`105.8 tok/s`** | **`98.6 - 140.4 tok/s`** (`K=4`) | **`25.1 tok/s`** |
-| **3B** | `llama.cpp` `Q3_K_M` | `1,516.8 MiB` | `97.4 tok/s` | - | `27.9 tok/s` |
-| **3B** | `llama.cpp` `Q4_K_M` | `2,007.4 MiB` | `82.8 tok/s` | - | `21.8 tok/s` |
+| **1.5B** | **`zLLM` `bp3+H128`** | **`775.2 MiB`** | **`189.8 tok/s`** | `130.6 - 206.6 tok/s` (`K=3`) | **`50.4 - 51.2 tok/s`** |
+| **1.5B** | `llama.cpp` `Q3_K_M` | `786.0 MiB` | `163.9 tok/s` | *not measured* | `46.2 tok/s` |
+| **1.5B** | `llama.cpp` `Q4_K_M` | `1,065.0 MiB` | `144.6 tok/s` | *not measured* | `39.5 tok/s` |
+| **3B** | **`zLLM` `bp3+H128`** | **`1,436.1 MiB`** | **`105.8 tok/s`** | **`98.6 - 140.4 tok/s`** (`K=4`) | `25.1 tok/s` |
+| **3B** | `llama.cpp` `Q3_K_M` | `1,516.8 MiB` | `97.4 tok/s` | *not measured* | **`27.9 tok/s`** |
+| **3B** | `llama.cpp` `Q4_K_M` | `2,007.4 MiB` | `82.8 tok/s` | *not measured* | `21.8 tok/s` |
 | **7B** | **`zLLM` `bp3+H128`** | **`3,687.1 MiB`** | **`50.7 tok/s`** | **`64.8 - 102.5 tok/s`** (`K=5`, `3.99 GiB` VRAM) | **`15.2 tok/s`** |
-| **7B** | `llama.cpp` `Q3_K_M` | `3,632.0 MiB` | `47.1 tok/s` | - | `11.5 tok/s` |
-| **7B** | `llama.cpp` `Q4_K_M` | `4,466.1 MiB` | `36.6 tok/s` | - | `9.0 tok/s` |
+| **7B** | `llama.cpp` `Q3_K_M` | `3,632.0 MiB` | `47.1 tok/s` | *not measured* | `11.5 tok/s` |
+| **7B** | `llama.cpp` `Q4_K_M` | `4,466.1 MiB` | `36.6 tok/s` | *not measured* | `9.0 tok/s` |
 
 ### 9e. Separate `llama-perplexity` Reference (`strided -c 512 --chunks 64`) & `7B` Live Prompt Summary
 
