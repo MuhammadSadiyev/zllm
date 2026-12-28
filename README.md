@@ -1,10 +1,8 @@
 # zLLM
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cover-zllm-dark.svg?v=3" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/cover-zllm-light.svg?v=3" />
-  <img alt="zLLM" src="docs/assets/cover-zllm-dark.svg?v=3" />
-</picture>
+<p align="center">
+  <img alt="zLLM" src="docs/assets/zllm-banner.svg" width="100%" />
+</p>
 
 <div align="center">
 

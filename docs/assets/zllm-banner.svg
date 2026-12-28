@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 180" width="1200" height="180" role="img" aria-label="zLLM">
-  <rect width="1200" height="180" rx="12" fill="#0D1117" stroke="#21262D" stroke-width="1" />
+  <rect width="1200" height="180" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1" />
   <g transform="translate(474, 54)">
     <!-- Minimal // double-slash velocity mark -->
     <polygon points="22,12 36,12 18,64 4,64" fill="#38BDF8" fill-opacity="0.38" />
