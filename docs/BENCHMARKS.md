@@ -234,4 +234,74 @@ Our 3-plane dyadic Bit-Plane grid `{-7, -5, -3, -1, +1, +3, +5, +7} * scale_fp16
 | **`zllm-run --gpu` OPT-V2 (`lm=256, pin=4096`, 5 runs)** | **`182.23 ± 5.38 tok/s`** (`188.8` peak) | **`185.32 tok/s`** | `~0.00 ms/tok` | **`772.2 MiB` VRAM** |
 | **`zllm-run --gpu` OPT-V2 (`lm=512, pin=8192`, 5 runs)** | **`189.81 ± 4.59 tok/s`** (**`197.2` peak**, **+31.3%**) | **`189.48 tok/s`** | `~0.00 ms/tok` | **`772.2 MiB` VRAM** |
 
-> **Honest Quality Note:** On `qwen2.5-1.5b-h128-gptq-bp3.zllm` (`PPL 14.04`), prose, Python code snippets, and 3-bullet technical summaries are fluent with clean `<|im_end|>` stops and exact CPU/GPU parity. On delicate multi-step reasoning traps like the Bat-and-Ball word problem, 3.125-bit quantization on a 1.5B model can still slip relative to BF16 (`$0.30` vs BF16 `$0.05`).
+> **Honest Quality Note:** On `qwen2.5-1.5b-h128-gptq-bp3.zllm` (`PPL 14.04`), prose, Python code snippets, and 3-bullet technical summaries are fluent with clean `<|im_end|>` stops and exact CPU/GPU parity. On delicate multi-step reasoning traps like the Bat-and-Ball word problem, 3.125-bit quantization on a 1.5B model can still slip relative to BF16 (`$0.30` vs BF16 `$0.05`). Scaling to 3B (`PPL 12.46`) and 7B (`PPL 10.23`) eliminates this slip cleanly (both solve Bat-and-Ball to `$0.05` step-by-step).
+
+---
+
+## 9. Full `Qwen2.5` Family (`0.5B / 1.5B / 3B / 7B`), AVX2 CPU Attention, Tensor Core `mma.sync` & `llama.cpp` Baselines (`v0.9.0`)
+
+### 9a. Zero-QAT `SmoothQuant + H_128 + GPTQ bp3` Scaling (`RTX 4050 6 GB`)
+
+All four models were exported directly from Hugging Face `safetensors` shards on a single 6 GB laptop RTX 4050 (`scripts/export_h128_gptq_bp3.py`, zero QAT, layer-by-layer streaming) and verified on the **real unpacked `.zllm` binary** using identical non-overlapping `64 x 512` WikiText-2 windows:
+
+| Model | `.zllm` Size | Convert Time (RTX 4050) | Peak VRAM | BF16 PPL (`64x512`) | Real `.zllm` PPL (GPU FP) | Real `.zllm` PPL (CPU `int8_g128`) | ΔPPL (vs BF16) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen2.5-0.5B-Instruct`** *(Draft)* | `296.38 MiB` | `162.1 s` (`2.7 min`) | `0.44 GiB` | `18.7527` | - | - | *(Draft model)* |
+| **`Qwen2.5-1.5B-Instruct`** | `775.22 MiB` | `406.2 s` (`6.8 min`) | `1.38 GiB` | `12.3480` | **`14.0437`** | **`14.0433`** | **`+1.6957`** |
+| **`Qwen2.5-3B-Instruct`** | `1,436.09 MiB` | `728.1 s` (`12.1 min`) | `2.18 GiB` | `11.1407` | **`12.4566`** | **`12.4553`** | **`+1.3159`** |
+| **`Qwen2.5-7B-Instruct`** *(untied)* | `3,687.08 MiB` | `810.5 s` (`13.5 min`) | `4.09 GiB` | `9.4917` | **`10.2383`** | **`10.2320`** | **`+0.7466`** |
+
+### 9b. AVX2 CPU `int4_g32` Attention Optimization (`csrc/zllm_runtime.c`)
+
+Replacing scalar group-32 activation quantization and 3 separate Q/K/V OpenMP regions with AVX2 `quant_act_g32_avx2`, 4-row `_mm256_maddubs_epi16` + F16C `_mm_cvtph_ps`, and fused single-region QKV (`1-step` CPU logits parity `cos = 0.999403`, `Top-1 = 17 vs 17`):
+
+- **`1.5B` CPU `12t` (`i5-13420H`):** `attn` dropped from `7.19 ms` to **`5.13 - 5.19 ms`** (`-27.8%`), pushing decode to **`50.43 tok/s`** (`lm=512/pin=8192`) and **`51.15 tok/s`** (`lm=256/pin=4096`) — **`+27.7%` to `+29.5%` faster than `llama.cpp Q4_K_M` (`39.49 tok/s`)**.
+- **`3B` CPU `12t` (`lm=512/pin=8192`):** **`25.09 tok/s`** (`+15.0%` vs `llama.cpp Q4_K_M 21.83 tok/s`).
+- **`7B` CPU `12t` (`lm=512/pin=8192`):** **`15.22 tok/s`** (`+69.7%` vs `llama.cpp Q4_K_M 8.97 tok/s`, `+32.2%` vs `Q3_K_M 11.51 tok/s`).
+
+### 9c. Tensor Core `mma.sync.aligned.m16n8k16` Batch-Verify & Chunk-8 Prefill (`csrc/zllm_cuda.h`)
+
+Dequantizing `bp3`, `int4_g32`, and `lm_head` Plane-0 weights once per tile via pure register-ALU `pack_f16x2` (`0 B` local-memory spill across all 16 CUDA kernels on `sm_89`) and executing `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`:
+
+| `3B` `verify (B=5)` Kernel (`graph_off`) | Before (`ms/step`) | Tensor Core `mma.sync` (`ms/step`) | Speedup |
+| :--- | ---: | ---: | ---: |
+| `FFN gate+up+SwiGLU (bp3)` | `14.526 ms` | **`5.856 ms`** | **2.48x** |
+| `FFN down_proj (bp3)` | `12.172 ms` | **`3.430 ms`** | **3.55x** |
+| `lm_head (B x Plane0 + Stage2)` | `4.838 ms` | **`1.689 ms`** | **2.86x** |
+| `Attn QKV + O_proj (int4_g32)` | `4.593 ms` | **`2.458 ms`** | **1.87x** |
+| `RoPE + KV + GQA + RMSNorm + FWHT` | `1.810 ms` | **`1.553 ms`** | `1.17x` |
+| **Total (`graph_off` / `graph_on`)** | **`37.94 ms`** | **`14.99 ms`** (`14.39 - 14.69 ms` graph_on) | **2.58x** |
+
+- **Chunk-8 Tensor Core Prefill speedup (`3.0x - 4.0x`):** `1.5B` jumped to **`653 - 863 tok/s`**, `3B` to **`356 - 456 tok/s`**, and `7B` to **`158 - 203 tok/s`**.
+- **Lossless Speculative Decoding (`--draft qwen2.5-0.5b-h128-gptq-bp3.zllm`, `temp=0.0`):** **`18/18` (`100%`) `EXACT=True`** token-for-token parity across `1.5B`, `3B`, and `7B` on P1 (Bat & Ball, 256 tok), P2 (Palindrome Python, 128 tok), and P3 (AVX-512 3 bullets, 128 tok).
+
+### 9d. Head-to-Head Speed: `zLLM` vs. `llama.cpp b13717` (`i5-13420H` + `RTX 4050 6 GB`)
+
+All `llama.cpp` models (including `7B-Q4_K_M`, `4,466 MiB`) fit fully on GPU (`-ngl 99`) via `llama-bench.exe -p 0 -n 64 -r 3`:
+
+| Model | Engine / Format | File Size | GPU `tg64` (Base) | GPU `Spec` (`+0.5B`, bit-exact) | CPU `12t` `tg64` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **1.5B** | **`zLLM` `bp3+H128`** | **`775.2 MiB`** | **`189.8 tok/s`** | **up to `206.6 tok/s`** (`K=3`, P1) | **`50.4 - 51.2 tok/s`** |
+| **1.5B** | `llama.cpp` `Q3_K_M` | `786.0 MiB` | `163.9 tok/s` | - | `46.2 tok/s` |
+| **1.5B** | `llama.cpp` `Q4_K_M` | `1,065.0 MiB` | `144.6 tok/s` | - | `39.5 tok/s` |
+| **3B** | **`zLLM` `bp3+H128`** | **`1,436.1 MiB`** | **`105.8 tok/s`** | **`98.6 - 140.4 tok/s`** (`K=4`) | **`25.1 tok/s`** |
+| **3B** | `llama.cpp` `Q3_K_M` | `1,516.8 MiB` | `97.4 tok/s` | - | `27.9 tok/s` |
+| **3B** | `llama.cpp` `Q4_K_M` | `2,007.4 MiB` | `82.8 tok/s` | - | `21.8 tok/s` |
+| **7B** | **`zLLM` `bp3+H128`** | **`3,687.1 MiB`** | **`50.7 tok/s`** | **`64.8 - 102.5 tok/s`** (`K=5`, `3.99 GiB` VRAM) | **`15.2 tok/s`** |
+| **7B** | `llama.cpp` `Q3_K_M` | `3,632.0 MiB` | `47.1 tok/s` | - | `11.5 tok/s` |
+| **7B** | `llama.cpp` `Q4_K_M` | `4,466.1 MiB` | `36.6 tok/s` | - | `9.0 tok/s` |
+
+### 9e. Separate `llama-perplexity` Reference (`strided -c 512 --chunks 64`) & `7B` Live Prompt Summary
+
+Because `llama-perplexity.exe -c 512 --chunks 64` evaluates overlapping strided windows (giving each evaluated token 256+ tokens of prior context, unlike the non-overlapping `64 x 512` windows in Section 9a), its raw WikiText-2 PPL values are reported separately here for transparency:
+
+| `llama.cpp` GGUF (`bartowski` / `Qwen`) | Strided WikiText-2 PPL (`-c 512 --chunks 64`) |
+| :--- | ---: |
+| `Qwen2.5-1.5B-Instruct-Q3_K_M` | `10.8070` |
+| `Qwen2.5-3B-Instruct-Q3_K_M` / `Q4_K_M` | `12.9003` / `8.9377` |
+| `Qwen2.5-7B-Instruct-Q3_K_M` / `Q4_K_M` | `7.6572` / `7.3726` |
+
+- **`Qwen2.5-7B-Instruct-zLLM` (`PPL 10.23`, `3,687 MiB`) live generation check (`temp=0.0`, RTX 4050):**
+  - **P1 (Bat & Ball):** Sets up `x + (x + 1) = 1.10 -> 2x = 0.10 -> x = 0.05` (`$0.05`, 5 cents); `Base 50.68 tok/s` -> `Spec K=5` **`102.49 tok/s`** (`avg_accept = 3.31/5`, `EXACT=True`).
+  - **P2 (Palindrome Python):** Clean `O(n^2)` time / `O(1)` space `"Expand Around Center"` function; `Base 50.83 tok/s` -> `Spec K=5` **`73.63 tok/s`** (`avg_accept = 1.95/5`, `EXACT=True`).
+  - **P3 (AVX-512 VPOPCNTDQ):** 3 concise, accurate bullets (*Parallelism*, *Instruction Efficiency*, *Memory Access Patterns*); `Base 50.07 tok/s` -> `Spec K=5` **`64.81 tok/s`** (`avg_accept = 1.62/5`, `EXACT=True`).

@@ -12,10 +12,14 @@ build/
 *.o
 *.a
 *.out
+*.exe
+*.dll
 
 # Benchmark artifacts, KV pages, and model weights
 *.bin
 *.kvpage
+*.kvr2
+*.zllm
 *.pt
 *.safetensors
 *.gguf
