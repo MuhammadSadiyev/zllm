@@ -26,7 +26,7 @@ Competing head-on with data-center compute is obviously out of the question. The
 
 Still, chasing that constraint led to real systems ideas worth building: 0-QAT 3-bit bit-plane kernels, two-stage `lm_head` screening, and treating an NVMe SSD as persistent KV-cache memory instead of paying the prefill tax over and over. **zLLM** is the result of those experiments.
 
-Right now, zLLM is not a drop-in replacement for `llama.cpp` or `Ollama`. Those ecosystems are massive and battle-tested. My goal isn't to clone them—it's to push specific bottlenecks (memory bandwidth, quantization layout, and persistent KV storage) further than general-purpose engines currently do, and eventually build something genuinely better for running strong local AI on modest hardware.
+Right now, zLLM only supports Qwen2.5, so it can't replace `llama.cpp` or `Ollama` today. Long-term, though, the goal is straightforward: build a lighter, faster local inference engine from first principles—starting with the bottlenecks (memory bandwidth, 3-bit bit-plane layout, and SSD KV-caching) where general-purpose engines leave performance on the table.
 
 ## What's Inside
 
