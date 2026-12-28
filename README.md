@@ -18,7 +18,7 @@
 
 ## Quick start
 
-Zero Python, zero PyTorch, zero CUDA SDK required. Just compile one C file and run:
+Zero Python, zero PyTorch, zero CUDA SDK required *(Linux / Windows, x86 CPU + NVIDIA GPU)*. Just compile one C file and run:
 
 ```bash
 git clone https://github.com/MuhammadSadiyev/zllm.git && cd zllm
@@ -27,7 +27,7 @@ make build   # Windows: gcc -O3 -march=native -fopenmp csrc/zllm_runtime.c -o bu
 # Download Qwen2.5-7B (3.6 GB, fits in 6 GB VRAM)
 curl -L -o qwen2.5-7b.zllm https://huggingface.co/xabarquti/Qwen2.5-7B-Instruct-zLLM/resolve/main/qwen2.5-7b-h128-gptq-bp3.zllm
 
-# Chat on GPU (50 tok/s on RTX 4050) or CPU (omit --gpu)
+# Chat on GPU (51 tok/s on RTX 4050) or CPU (omit --gpu)
 ./build/zllm-run qwen2.5-7b.zllm --gpu -i
 ```
 
@@ -49,7 +49,11 @@ Measured on a single laptop (**Intel i5-13420H** + **RTX 4050 6 GB**). See [`doc
 | **Qwen2.5-3B** | 1.4 GB | 106 tok/s | 99 – 140 tok/s | 25 tok/s | [Hugging Face](https://huggingface.co/xabarquti/Qwen2.5-3B-Instruct-zLLM) |
 | **Qwen2.5-7B** | 3.6 GB | 51 tok/s | 65 – 102 tok/s | 15 tok/s | [Hugging Face](https://huggingface.co/xabarquti/Qwen2.5-7B-Instruct-zLLM) |
 
+> *Draft speed varies by prompt acceptance rate (`EXACT=True`, lossless). vs `llama.cpp` `Q3_K_M`: `+7.7%` to `+15.8%` faster on GPU, `+32%` on 7B CPU (`7B ΔPPL = +0.74` vs BF16).*
+
 ## SSD Document Memory (15×–21× faster RAG)
+
+*(Optional Python wrapper for PDF indexing & OpenAI server; the standalone C binary also supports SSD KV-cache via `--save-kv` / `--load-kv`.)*
 
 Save a document's memory onto your SSD once and ask unlimited questions without re-reading it:
 
