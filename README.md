@@ -18,7 +18,7 @@
 
 ## Quick start
 
-Zero Python, zero PyTorch, zero CUDA SDK required *(Linux / Windows, x86 CPU + NVIDIA GPU)*. Just compile one C file and run:
+Zero Python, zero PyTorch, no `nvcc` / CUDA Toolkit build needed *(Linux / Windows x86_64 CPU + NVIDIA GPU; `--gpu` loads the NVIDIA driver + `libnvrtc` at runtime, and `--draft` / chunk-8 prefill require Ampere `sm_80+`)*. Just compile one C file and run:
 
 ```bash
 git clone https://github.com/MuhammadSadiyev/zllm.git && cd zllm
@@ -69,6 +69,14 @@ zllm serve ./idx --port 8000                                   # OpenAI API serv
   <br />
   <i>1x real-time document QA on a laptop CPU: <b>zLLM (0.27s)</b> vs llama.cpp re-prefill (5.03s)</i>
 </p>
+
+## Scope & Limitations
+
+- `zllm` is an open-source systems research & inference primitives lab.
+- `zllm-run` currently targets the `Qwen2.5` family (`0.5B`–`7B`, `.zllm` format) on x86_64 CPU (`AVX2` / `AVX-512`) and NVIDIA GPUs (`sm_70+` decode, `sm_80+` Tensor Core chunk-8 prefill & `--draft`; no Apple Silicon Metal / AMD backend).
+- `--gpu` uses greedy (`argmax`) decoding and requires `libnvrtc` (`nvrtc64_120_0.dll` / `libnvrtc.so.12`, bundled with PyTorch CUDA or `pip install nvidia-cuda-nvrtc-cu12`, override via `ZLLM_NVRTC_PATH`).
+- `lm_head` uses two-stage Plane-0 screening (`98.0%` Top-1 agree, `D_KL = 0.0436` vs exact BF16).
+- SSD Document Memory (`zllm index` / `zllm ask` / `zllm serve`) is a Python prototype (`KVC2` INT4+sinks codec on PyTorch; `zstd`-packed `--slot-save-path` wrapper on `llama-server`); native C `KVR2` `--save-kv`/`--load-kv` runs on CPU mode.
 
 ## Docs
 

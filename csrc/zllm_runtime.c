@@ -2462,6 +2462,7 @@ static void forward_batch_cpu(const ZllmModel *mdl, RunState *s, const int *in_t
     float *bk  = (float *)zllm_aligned_alloc(64, (size_t)B * (size_t)kv_dim * sizeof(float));
     float *bv  = (float *)zllm_aligned_alloc(64, (size_t)B * (size_t)kv_dim * sizeof(float));
     float *bhb = (float *)zllm_aligned_alloc(64, (size_t)B * (size_t)F * sizeof(float));
+    float *att_batch = (float *)zllm_aligned_alloc(64, (size_t)B * (size_t)c->num_heads * (size_t)s->max_seq * sizeof(float));
     int8_t  *xq_all   = (int8_t *)zllm_aligned_alloc(64, (size_t)B * (size_t)D * sizeof(int8_t));
     float   *xsc_all  = (float *)malloc((size_t)B * (size_t)(D / 32) * sizeof(float));
     int32_t *xsum_all = (int32_t *)malloc((size_t)B * (size_t)(D / 32) * sizeof(int32_t));
@@ -2512,7 +2513,7 @@ static void forward_batch_cpu(const ZllmModel *mdl, RunState *s, const int *in_t
             const float *qh = bq + (size_t)b * (size_t)q_dim + h * c->head_dim;
             float *oh = bxb + (size_t)b * (size_t)D + h * c->head_dim;
             int kvh = h / kv_mul;
-            float att_local[4096];
+            float *att_local = att_batch + (size_t)bh * (size_t)s->max_seq;
             float max_s = -1e30f;
             for (int t = 0; t <= p; t++) {
                 const uint16_t *kh = s->key_cache + layer_off + (size_t)t * (size_t)kv_dim + kvh * c->head_dim;
@@ -2644,7 +2645,7 @@ static void forward_batch_cpu(const ZllmModel *mdl, RunState *s, const int *in_t
 
     for (int b = 0; b < B; b++) act_precomp_free(&ap_b[b]);
     free(xsum_all); free(xsc_all);
-    zllm_aligned_free(xq_all); zllm_aligned_free(bhb); zllm_aligned_free(bv);
+    zllm_aligned_free(xq_all); zllm_aligned_free(att_batch); zllm_aligned_free(bhb); zllm_aligned_free(bv);
     zllm_aligned_free(bk); zllm_aligned_free(bq); zllm_aligned_free(bxb); zllm_aligned_free(bx);
 }
 
@@ -2662,16 +2663,22 @@ static const char *detect_simd_name(void) {
 #endif
 }
 
-static int is_stop_token(const RunState *s, int tok) {
-    for (int i = 0; i < s->n_stop; i++) {
-        if (s->stop_ids[i] == tok) return 1;
-    }
+static int is_stop_id(const int *stop_ids, int n_stop, int tok) {
+    for (int i = 0; i < n_stop; i++) if (stop_ids[i] == tok) return 1;
     return 0;
 }
 
+static void add_stop_id(int *stop_ids, int *n_stop, int tok) {
+    if (tok < 0 || *n_stop >= 8) return;
+    if (!is_stop_id(stop_ids, *n_stop, tok)) stop_ids[(*n_stop)++] = tok;
+}
+
+static int is_stop_token(const RunState *s, int tok) {
+    return is_stop_id(s->stop_ids, s->n_stop, tok);
+}
+
 static void add_stop_token(RunState *s, int tok) {
-    if (tok < 0 || s->n_stop >= 8) return;
-    if (!is_stop_token(s, tok)) s->stop_ids[s->n_stop++] = tok;
+    add_stop_id(s->stop_ids, &s->n_stop, tok);
 }
 
 int main(int argc, char **argv) {
@@ -2759,6 +2766,139 @@ int main(int argc, char **argv) {
             return 1;
         }
         vocab_build_hash(&mdl.vocab);
+        if (use_gpu) {
+            if (load_kv || save_kv) {
+                fprintf(stderr, "zllm-run: --load-kv / --save-kv is currently supported in CPU mode only (omit --gpu).\n");
+                free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm);
+                return 1;
+            }
+            if (temp > 0.0f) {
+                fprintf(stderr, "[zllm-run] Note: --gpu currently uses greedy decoding (ignoring --temp %.2f).\n", temp);
+            }
+            int max_seq = (ctx_size > steps + 128) ? ctx_size : (steps + 128);
+            double t_cu0 = zllm_now_ms();
+            CudaRuntime cr;
+            if (zllm_cuda_init(&cr) != 0 || zllm_cuda_upload_model(&cr, &mdl, max_seq) != 0) {
+                if (cr.ctx) cr.api.cuCtxDestroy_v2(cr.ctx);
+                free(cr.layers);
+                free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm);
+                return 1;
+            }
+            if (cr.cc_major >= 8 && cr.fn_b_qkv_int4) {
+                zllm_cuda_alloc_batch(&cr, &mdl, 8);
+            }
+            double cu_init_ms = zllm_now_ms() - t_cu0;
+
+            int im_start = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_start|>", 12);
+            int im_end   = vocab_lookup(&mdl.vocab, (const uint8_t *)"<|im_end|>", 10);
+            int stop_ids[8], n_stop = 0;
+            add_stop_id(stop_ids, &n_stop, mdl.cfg.eos_token_id);
+            add_stop_id(stop_ids, &n_stop, im_end);
+            add_stop_id(stop_ids, &n_stop, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|endoftext|>", 13));
+            add_stop_id(stop_ids, &n_stop, vocab_lookup(&mdl.vocab, (const uint8_t *)"<|eot_id|>", 10));
+
+            printf("[zllm-run] Interactive chat (GPU) | %s (sm_%d%d, %.1f/%.1f MiB VRAM) | L=%d D=%d F=%d | ctx=%d | mmap=%.1f ms | cuda_init=%.1f ms\n",
+                   cr.dev_name, cr.cc_major, cr.cc_minor,
+                   (double)cr.used_vram / (1024.0 * 1024.0), (double)cr.total_vram / (1024.0 * 1024.0),
+                   mdl.cfg.num_layers, mdl.cfg.hidden_size, mdl.cfg.intermediate_size,
+                   max_seq, open_ms, cu_init_ms);
+            printf("[zllm-run] Type a message (or /reset to clear KV cache, /exit to quit).\n");
+
+            char line[4096];
+            int turn_toks[4096];
+            int gen_ids[2048];
+            int pos = 0;
+
+            for (;;) {
+                printf("\n> ");
+                fflush(stdout);
+                if (!fgets(line, sizeof(line), stdin)) break;
+                size_t len = strlen(line);
+                while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+                if (len == 0) continue;
+                if (strcmp(line, "/exit") == 0 || strcmp(line, "exit") == 0 || strcmp(line, "quit") == 0) break;
+                if (strcmp(line, "/reset") == 0) {
+                    pos = 0;
+                    printf("[zllm-run] KV cache cleared.\n");
+                    continue;
+                }
+
+                int n_turn = 0;
+                if (im_start >= 0 && im_end >= 0) {
+                    turn_toks[n_turn++] = im_start;
+                    n_turn += vocab_encode_bpe(&mdl.vocab, "user\n", turn_toks + n_turn, 4096 - n_turn);
+                    n_turn += vocab_encode_bpe(&mdl.vocab, line, turn_toks + n_turn, 4096 - n_turn);
+                    turn_toks[n_turn++] = im_end;
+                    n_turn += vocab_encode_bpe(&mdl.vocab, "\n", turn_toks + n_turn, 4096 - n_turn);
+                    turn_toks[n_turn++] = im_start;
+                    n_turn += vocab_encode_bpe(&mdl.vocab, "assistant\n", turn_toks + n_turn, 4096 - n_turn);
+                } else {
+                    n_turn = vocab_encode_bpe(&mdl.vocab, line, turn_toks, 4096);
+                }
+                if (pos + n_turn + steps + 8 >= max_seq) {
+                    printf("[zllm-run] Context window reached (%d/%d); resetting KV cache.\n", pos, max_seq);
+                    pos = 0;
+                }
+
+                double t_p0 = zllm_now_ms();
+                int next_tok = 0;
+                int i = 0;
+                if (cr.cc_major >= 8 && cr.fn_b_qkv_int4 && n_turn > 8) {
+                    while (i + 8 < n_turn) {
+                        zllm_cuda_prefill_chunk(&cr, &mdl, turn_toks + i, 8, pos);
+                        pos += 8;
+                        i += 8;
+                    }
+                }
+                for (; i < n_turn; i++) {
+                    next_tok = zllm_cuda_forward_token(&cr, &mdl, turn_toks[i], pos++, (i == n_turn - 1), NULL, 0, rep_penalty, pin_tokens);
+                }
+                cr.api.cuCtxSynchronize();
+                double p_ms = zllm_now_ms() - t_p0;
+
+                int n_gen = 0;
+                if (steps > 0 && !is_stop_id(stop_ids, n_stop, next_tok)) {
+                    gen_ids[n_gen++] = next_tok;
+                    vocab_print_token(&mdl.vocab, next_tok);
+                    fflush(stdout);
+                }
+                double t_d0 = zllm_now_ms();
+                for (int s = 1; s < steps && n_gen < 2048 && pos < max_seq - 4; s++) {
+                    if (is_stop_id(stop_ids, n_stop, next_tok)) break;
+                    int win = (n_gen < 64) ? n_gen : 64;
+                    next_tok = zllm_cuda_forward_token(&cr, &mdl, next_tok, pos++, 1, gen_ids + (n_gen - win), win, rep_penalty, pin_tokens);
+                    if (is_stop_id(stop_ids, n_stop, next_tok)) break;
+                    gen_ids[n_gen++] = next_tok;
+                    vocab_print_token(&mdl.vocab, next_tok);
+                    fflush(stdout);
+                }
+                cr.api.cuCtxSynchronize();
+                double d_ms = zllm_now_ms() - t_d0;
+
+                if (im_end >= 0 && pos < max_seq - 2) {
+                    zllm_cuda_forward_token(&cr, &mdl, im_end, pos++, 0, NULL, 0, rep_penalty, pin_tokens);
+                    int nl_tok[4];
+                    int n_nl = vocab_encode_bpe(&mdl.vocab, "\n", nl_tok, 4);
+                    for (int k = 0; k < n_nl && pos < max_seq - 1; k++) {
+                        zllm_cuda_forward_token(&cr, &mdl, nl_tok[k], pos++, 0, NULL, 0, rep_penalty, pin_tokens);
+                    }
+                    cr.api.cuStreamSynchronize(cr.stream);
+                }
+                double dec_tps = (n_gen > 1 && d_ms > 0.0) ? ((double)(n_gen - 1) * 1000.0 / d_ms) : 0.0;
+                printf("\n[prefill %d tok @ %.1f tok/s | decode %d tok @ %.1f tok/s | ctx %d/%d]\n",
+                       n_turn, (double)n_turn * 1000.0 / (p_ms > 1e-6 ? p_ms : 1.0),
+                       n_gen, dec_tps, pos, max_seq);
+            }
+
+            if (cr.decode_graph_exec) cr.api.cuGraphExecDestroy(cr.decode_graph_exec);
+            if (cr.decode_graph) cr.api.cuGraphDestroy(cr.decode_graph);
+            cr.api.cuCtxDestroy_v2(cr.ctx);
+            free(cr.layers);
+            free(mdl.vocab.ht_ids);
+            free(mdl.layers);
+            zllm_mmap_close(&mm);
+            return 0;
+        }
         int loaded_S = 0;
         if (load_kv) {
             if (kvr2_peek_seq(load_kv, &loaded_S) != 0) {
@@ -2964,9 +3104,19 @@ int main(int argc, char **argv) {
     int max_seq = loaded_S + n_prompt + steps + 32;
 
     if (use_gpu) {
+        if (load_kv || save_kv) {
+            fprintf(stderr, "zllm-run: --load-kv / --save-kv is currently supported in CPU mode only (omit --gpu).\n");
+            free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm);
+            return 1;
+        }
+        if (temp > 0.0f) {
+            fprintf(stderr, "[zllm-run] Note: --gpu currently uses greedy decoding (ignoring --temp %.2f).\n", temp);
+        }
         double t_cu0 = zllm_now_ms();
         CudaRuntime cr;
         if (zllm_cuda_init(&cr) != 0 || zllm_cuda_upload_model(&cr, &mdl, max_seq) != 0) {
+            if (cr.ctx) cr.api.cuCtxDestroy_v2(cr.ctx);
+            free(cr.layers);
             free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm); return 1;
         }
         double cu_init_ms = zllm_now_ms() - t_cu0;
@@ -2986,7 +3136,7 @@ int main(int argc, char **argv) {
 
         double t_p0 = zllm_now_ms();
         int next_tok = 0, pos = 0;
-        if (n_prompt > 8 && !dump_logits) {
+        if (cr.cc_major >= 8 && cr.fn_b_qkv_int4 && n_prompt > 8 && !dump_logits) {
             zllm_cuda_alloc_batch(&cr, &mdl, 8);
             while (pos + 8 < n_prompt) {
                 zllm_cuda_prefill_chunk(&cr, &mdl, prompt + pos, 8, pos);
@@ -3021,6 +3171,15 @@ int main(int argc, char **argv) {
         }
         double t_d0 = zllm_now_ms();
         if (draft_path && draft_k >= 1 && draft_k <= 7 && !stopped) {
+            if (cr.cc_major < 8 || !cr.fn_b_qkv_int4) {
+                fprintf(stderr, "zllm-run: --gpu --draft requires an Ampere+ GPU (sm_80+, detected sm_%d%d).\n",
+                        cr.cc_major, cr.cc_minor);
+                if (cr.decode_graph_exec) cr.api.cuGraphExecDestroy(cr.decode_graph_exec);
+                if (cr.decode_graph) cr.api.cuGraphDestroy(cr.decode_graph);
+                cr.api.cuCtxDestroy_v2(cr.ctx);
+                free(cr.layers); free(prompt); free(mdl.vocab.ht_ids); free(mdl.layers); zllm_mmap_close(&mm);
+                return 1;
+            }
             ZllmMmap d_mm;
             ZllmModel d_mdl;
             if (zllm_mmap_open(draft_path, &d_mm) != 0 || zllm_model_bind(&d_mm, &d_mdl) != 0) {

@@ -127,12 +127,17 @@ static int zllm_cuda_load_api(CudaApi *api) {
         fprintf(stderr, "zllm-cuda: failed to load CUDA driver library (nvcuda.dll / libcuda.so.1)\n");
         return -1;
     }
-    for (int i = 0; nvrtc_names[i]; i++) {
+    const char *env_nvrtc = getenv("ZLLM_NVRTC_PATH");
+    if (env_nvrtc && env_nvrtc[0] != '\0') {
+        api->h_nvrtc = zllm_dlopen(env_nvrtc);
+    }
+    for (int i = 0; !api->h_nvrtc && nvrtc_names[i]; i++) {
         api->h_nvrtc = zllm_dlopen(nvrtc_names[i]);
-        if (api->h_nvrtc) break;
     }
     if (!api->h_nvrtc) {
-        fprintf(stderr, "zllm-cuda: failed to load NVRTC library (nvrtc64_120_0.dll / libnvrtc.so)\n");
+        fprintf(stderr,
+                "zllm-cuda: failed to load NVRTC library (nvrtc64_120_0.dll / libnvrtc.so.12).\n"
+                "  Hint: Install CUDA Runtime / `pip install nvidia-cuda-nvrtc-cu12`, or set ZLLM_NVRTC_PATH.\n");
         return -2;
     }
 
@@ -769,6 +774,7 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "/* -------------------------------------------------------------------------- */\n"
 "/* Tensor Core mma.sync.aligned.m16n8k16 Mini-GEMM Kernels (B <= 8, sm_80+)   */\n"
 "/* -------------------------------------------------------------------------- */\n"
+"#if ZLLM_SM_ARCH >= 800\n"
 "__device__ __forceinline__ u32 pack_f16x2(float lo, float hi) {\n"
 "    u32 r;\n"
 "    asm(\"cvt.rn.f16x2.f32 %0, %2, %1;\" : \"=r\"(r) : \"f\"(lo), \"f\"(hi));\n"
@@ -1421,6 +1427,7 @@ static const char *ZLLM_CUDA_KERNELS_SRC =
 "    for (int i = 0; i < n_blocks; i++) if (bv[i] > m) { m = bv[i]; id = bi[i]; }\n"
 "    out_tok[b] = id;\n"
 "}\n"
+"#endif /* ZLLM_SM_ARCH >= 800 */\n"
 "\n"
 "} /* extern C */\n";
 
@@ -1514,6 +1521,7 @@ static void zllm_cuda_print_kernel_regs(CudaRuntime *cr) {
     };
     printf("\n[gpu-regs] Kernel Register & Local-Memory (Spill) Report:\n");
     for (int i = 0; i < (int)(sizeof(list)/sizeof(list[0])); i++) {
+        if (!list[i].fn) continue;
         int regs = 0, lmem = 0, smem = 0;
         cr->api.cuFuncGetAttribute(&regs, CU_FUNC_ATTRIBUTE_NUM_REGS, list[i].fn);
         cr->api.cuFuncGetAttribute(&lmem, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, list[i].fn);
@@ -1567,10 +1575,12 @@ static int zllm_cuda_init(CudaRuntime *cr) {
         return -5;
     }
     char arch_opt[64];
+    char sm_def[64];
     int use_cubin = (cr->api.nvrtcGetCUBINSize && cr->api.nvrtcGetCUBIN);
     snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=%s_%d%d", use_cubin ? "sm" : "compute", cr->cc_major, cr->cc_minor);
-    const char *opts[] = { arch_opt, "--use_fast_math" };
-    nvrtcResult cres = cr->api.nvrtcCompileProgram(prog, 2, opts);
+    snprintf(sm_def, sizeof(sm_def), "-DZLLM_SM_ARCH=%d", cr->cc_major * 100 + cr->cc_minor * 10);
+    const char *opts[] = { arch_opt, sm_def, "--use_fast_math" };
+    nvrtcResult cres = cr->api.nvrtcCompileProgram(prog, 3, opts);
     if (cres != NVRTC_SUCCESS) {
         size_t log_sz = 0;
         cr->api.nvrtcGetProgramLogSize(prog, &log_sz);
@@ -1626,19 +1636,21 @@ static int zllm_cuda_init(CudaRuntime *cr) {
     GET_FN(fn_lm_screen_p0,     "k_lm_screen_p0");
     GET_FN(fn_lm_screen_thresh, "k_lm_screen_thresh");
     GET_FN(fn_lm_screen_refine, "k_lm_screen_refine");
-    GET_FN(fn_b_embed_int8,     "k_batch_embed_int8");
-    GET_FN(fn_b_rmsnorm,        "k_batch_rmsnorm");
-    GET_FN(fn_b_qkv_int4,       "k_batch_qkv_int4_g32");
-    GET_FN(fn_b_matvec_int4,    "k_batch_matvec_int4_g32");
-    GET_FN(fn_b_rope_kv,        "k_batch_rope_kv_store");
-    GET_FN(fn_b_gqa,            "k_batch_gqa_attention");
-    GET_FN(fn_b_swiglu_bp3,     "k_batch_fused_swiglu_bp3");
-    GET_FN(fn_b_fwht_128,       "k_batch_fwht_128");
-    GET_FN(fn_b_down_bp3,       "k_batch_matvec_bp3_add");
-    GET_FN(fn_b_lm_p0,          "k_batch_lm_screen_p0");
-    GET_FN(fn_b_lm_thresh,      "k_batch_lm_screen_thresh");
-    GET_FN(fn_b_lm_refine,      "k_batch_lm_screen_refine");
-    GET_FN(fn_b_lm_s2,          "k_batch_lm_argmax_s2");
+    if (cr->cc_major >= 8) {
+        GET_FN(fn_b_embed_int8,     "k_batch_embed_int8");
+        GET_FN(fn_b_rmsnorm,        "k_batch_rmsnorm");
+        GET_FN(fn_b_qkv_int4,       "k_batch_qkv_int4_g32");
+        GET_FN(fn_b_matvec_int4,    "k_batch_matvec_int4_g32");
+        GET_FN(fn_b_rope_kv,        "k_batch_rope_kv_store");
+        GET_FN(fn_b_gqa,            "k_batch_gqa_attention");
+        GET_FN(fn_b_swiglu_bp3,     "k_batch_fused_swiglu_bp3");
+        GET_FN(fn_b_fwht_128,       "k_batch_fwht_128");
+        GET_FN(fn_b_down_bp3,       "k_batch_matvec_bp3_add");
+        GET_FN(fn_b_lm_p0,          "k_batch_lm_screen_p0");
+        GET_FN(fn_b_lm_thresh,      "k_batch_lm_screen_thresh");
+        GET_FN(fn_b_lm_refine,      "k_batch_lm_screen_refine");
+        GET_FN(fn_b_lm_s2,          "k_batch_lm_argmax_s2");
+    }
 #undef GET_FN
     return 0;
 }

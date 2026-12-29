@@ -38,7 +38,7 @@ $(LM_HEAD_CLI): csrc/lm_head_screen.c csrc/common.h
 	@$(MKDIR_BUILD)
 	$(CC) $(CFLAGS) -DZLLM_BUILD_CLI csrc/lm_head_screen.c -o $@ $(LDFLAGS)
 
-$(ZLLM_RUN): csrc/zllm_runtime.c csrc/common.h
+$(ZLLM_RUN): csrc/zllm_runtime.c csrc/zllm_cuda.h csrc/common.h
 	@$(MKDIR_BUILD)
 	$(CC) $(CFLAGS) csrc/zllm_runtime.c -o $@ $(LDFLAGS)
 
