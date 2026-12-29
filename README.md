@@ -12,7 +12,7 @@
 [![CI](https://github.com/MuhammadSadiyev/zllm/actions/workflows/ci.yml/badge.svg)](https://github.com/MuhammadSadiyev/zllm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/MuhammadSadiyev/zllm?color=brightgreen)](https://github.com/MuhammadSadiyev/zllm/releases/latest)
 
-[Quick start](#quick-start) / [Models](#models) / [Why I built zLLM](#why-i-built-zllm) / [Benchmarks](docs/BENCHMARKS.md)
+[Quick start](#quick-start) / [Models](#models) / [Benchmarks](docs/BENCHMARKS.md)
 
 </div>
 
@@ -69,16 +69,6 @@ zllm serve ./idx --port 8000                                   # OpenAI API serv
   <br />
   <i>1x real-time document QA on a laptop CPU: <b>zLLM (0.27s)</b> vs llama.cpp re-prefill (5.03s)</i>
 </p>
-
-## Why I Built zLLM
-
-This project started with a fairly wild question: *is there any realistic way for an independent builder to compete with frontier labs like OpenAI, Google, or Anthropic?*
-
-Competing head-on with data-center compute is obviously out of the question. The only theoretical path was finding ways to make AI orders of magnitude (~1000×) cheaper. While exploring that direction on everyday hardware, it became clear that hitting 1000× on today's infrastructure isn't something you just solve overnight.
-
-Still, chasing that constraint led to real systems ideas worth building: 0-QAT 3-bit bit-plane kernels, two-stage `lm_head` screening, and treating an NVMe SSD as persistent KV-cache memory instead of paying the prefill tax over and over. **zLLM** is the result of those experiments.
-
-Right now, zLLM only supports Qwen2.5, so it can't replace `llama.cpp` or `Ollama` today. Long-term, though, the goal is straightforward: build a lighter, faster local inference engine from first principles—starting with the bottlenecks (memory bandwidth, 3-bit bit-plane layout, and SSD KV-caching) where general-purpose engines leave performance on the table.
 
 ## Docs
 
